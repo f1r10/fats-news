@@ -1,0 +1,30 @@
+# Publisher catalog and custom JSON discovery
+
+The optional `data/publisher-catalog.json` (or `FAST_NEWS_PUBLISHER_CATALOG`) contains candidate endpoints, not an access allowlist. On COLD, RECOVERY and audit discovery the engine considers exact-origin, robots-permitted catalog hints alongside existing discovery. Standard HTTP budgets and DNS validation remain in force. Existing explicit approved feed/JSON profiles and Brain records are unchanged. A trained profile may need an authorized `--direct-only --audit` scan to discover newly added hints.
+
+The conservative custom JSON parser accepts a single unambiguous article array with explicit publication dates and same-origin links. It recognizes explicit timezone-aware dates or plausible epoch seconds/milliseconds; ambiguous schemas, date conflicts and timezone-less dates are not guessed. Results are provisional snapshots, not proof of completeness. Unknown JSON endpoints must first be advertised by the site or supplied as catalog hints. No arbitrary API probing, browser impersonation or access-policy bypass is added.
+
+## Local catalog schema
+
+```json
+{"schema_version":1,"coverage":"unverified","queue":["https://publisher.example/"],"sites":{"https://publisher.example/":{"sources":["https://publisher.example/news/rss.xml"],"provenance":["operator"]}}}
+```
+
+The optional catalog is capped at 4 MiB, 10000 exact origins and 16 endpoints per origin. www/apex are counted once in validation; actual access policy uses exact origins. The separately supplied 1000-publisher inventory contains unverified candidates; some have no known endpoint. Source endpoints may be stale, restricted, section-specific or incomplete. Review source permissions before validation and third-party data rights before redistribution. The local catalog is under the ignored `data/` directory, not part of this source patch.
+
+To build a new inventory using public directory snapshots and an optional local News Gatherer archive:
+
+```bash
+uv run python tools/build_publisher_catalog.py --download --archive ~/news-gatherer-source.zip --count 1000
+```
+
+The importer reads new-discovery URL facts only; it does not execute archive code, import complete profiles or transfer browser, proxy, enumeration, backfill or timezone rules. Alternatively supply local `--rss-directory` and `--domains-csv` inputs. The pinned downloads are checked against Git blob hashes. Rebuilding can change the publisher selection. The supplied curated inventory also uses a local-news domain sample.
+
+## Live validation
+
+```bash
+uv run python tools/validate_publishers.py --summary-only
+uv run python tools/validate_publishers.py --confirm-authorized --learn --workers 3 --hours 24 --limit 20
+```
+
+After reviewing the initial results and permissions, omit `--limit` to process the remaining candidates. Repeating the command resumes unattempted publishers for the same hour interval; denied/failed sites are not automatically retried. Use a different `--journal` for a deliberately new validation round. `--learn` permits normal engine learning; omit it for no-learn mode. The journal stores only aggregate status, counts and performance, not article URLs or content. Per-site default budgets: 100 HTTP requests, 32 MiB decoded data, 60 source documents, 60 seconds, maximum 3 concurrent publishers by default. `--summary-only --require-all` exits 2 unless every queued publisher has returned at least one confirmed URL; even a passing gate does not prove complete coverage or exact recall. No real 1000-publisher validation was performed in the development environment.

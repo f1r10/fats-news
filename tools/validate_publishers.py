@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Bounded, resumable real-site validation; no article URLs/content retained.
+
+A successful row means recent confirmed URLs were observed in a bounded scan,
+not full publisher coverage. No blocked publisher is automatically retried.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+
+from fats_news.discovery.publisher_catalog import catalog_key, load_catalog
+
+
+SCHEMA = '''CREATE TABLE IF NOT EXISTS validations (
+    publisher TEXT NOT NULL, hours INTEGER NOT NULL, checked_at TEXT NOT NULL,
+    status TEXT NOT NULL, mode TEXT NOT NULL, confirmed INTEGER NOT NULL,
+    unknown_date INTEGER NOT NULL, incomplete INTEGER NOT NULL, coverage TEXT NOT NULL,
+    duration_ms REAL NOT NULL, http_requests INTEGER NOT NULL, downloaded_bytes INTEGER NOT NULL,
+    brain_saved INTEGER NOT NULL, warning_count INTEGER NOT NULL,
+    PRIMARY KEY (publisher, hours)
+)'''
+
+
+def load_queue(path):
+    sites = load_catalog(path)
+    payload = json.loads(Path(path).read_text(encoding='utf-8'))
+    values = payload.get('queue')
+    if not isinstance(values, list) or not values:
+        raise ValueError('Catalog has no validation queue')
+    found = {}
+    for value in values:
+        key = catalog_key(value)
+        if value not in sites or key in found:
+            raise ValueError('Catalog queue contains duplicate or unknown publishers')
+        found[key] = value
+    return list(found.values())
+
+
+def connect(path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path, timeout=30)
+    db.execute('PRAGMA journal_mode=WAL')
+    db.execute(SCHEMA)
+    db.commit()
+    return db
+
+
+def reduce_report(url, hours, payload):
+    r = payload['report']
+    m = r['metrics']
+    return (catalog_key(url), hours, r['checked_at'], r['status'], r['mode'],
+            sum(a.get('date_status') == 'CONFIRMED' for a in r['articles']),
+            sum(a.get('date_status') == 'UNKNOWN_DATE' for a in r['articles']),
+            int(r['incomplete']), r['coverage_status'], float(m['duration_ms']),
+            int(m['http_requests']), int(m['downloaded_bytes']),
+            int(payload.get('brain_saved', False)), len(r.get('errors', [])))
+
+
+def failure_row(url, hours, status, elapsed):
+    return (catalog_key(url), hours, datetime.now(timezone.utc).isoformat(), status,
+            'UNKNOWN', 0, 0, 1, 'unverified', elapsed * 1000, 0, 0, 0, 1)
+
+
+def scan_one(url, args):
+    started = time.monotonic()
+    command = [sys.executable, '-m', 'fats_news.main', url, '--time', str(args.hours), '--json',
+               '--max-requests', str(args.max_requests), '--max-bytes', str(args.max_bytes),
+               '--max-source-documents', str(args.max_source_documents), '--max-seconds', str(args.max_seconds)]
+    if getattr(args, 'no_browser', False):
+        command.append('--no-browser')
+    if not args.learn:
+        command.append('--no-learn')
+    env = os.environ.copy()
+    env['FAST_NEWS_PUBLISHER_CATALOG'] = str(args.catalog.resolve())
+    try:
+        proc = subprocess.run(command, env=env, capture_output=True, timeout=args.max_seconds + 20)
+        if proc.returncode != 0:
+            return failure_row(url, args.hours, 'cli_failure', time.monotonic() - started)
+        return reduce_report(url, args.hours, json.loads(proc.stdout))
+    except subprocess.TimeoutExpired:
+        return failure_row(url, args.hours, 'cli_timeout', time.monotonic() - started)
+    except (ValueError, KeyError, TypeError, OSError):
+        return failure_row(url, args.hours, 'cli_invalid_result', time.monotonic() - started)
+
+
+def record(db, row):
+    db.execute('INSERT OR REPLACE INTO validations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', row)
+    db.commit()
+
+
+def summary(db, queue, hours):
+    keys = {catalog_key(url) for url in queue}
+    rows = [r for r in db.execute('SELECT publisher,status,confirmed,unknown_date,incomplete,coverage,duration_ms,http_requests,brain_saved FROM validations WHERE hours=?', (hours,)) if r[0] in keys]
+    counts = {}
+    for row in rows:
+        counts[row[1]] = counts.get(row[1], 0) + 1
+    return {'candidate_publishers': len(keys), 'attempted_publishers': len(rows),
+            'publishers_with_confirmed_urls': sum(r[2] > 0 for r in rows),
+            'publishers_without_confirmed_urls': sum(r[2] == 0 for r in rows),
+            'publishers_remaining': len(keys) - len(rows),
+            'confirmed_url_count_sum': sum(r[2] for r in rows),
+            'brain_saved_count': sum(r[8] for r in rows),
+            'statuses': counts, 'all_publishers_returned_confirmed_urls': len(rows) == len(keys) and all(r[2] > 0 for r in rows),
+            'complete_publisher_coverage_proven': False}
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--catalog', type=Path, default=Path('data/publisher-catalog.json'))
+    p.add_argument('--journal', type=Path, default=Path('data/publisher-validation.sqlite3'))
+    p.add_argument('--hours', type=int, default=24)
+    p.add_argument('--workers', type=int, default=3)
+    p.add_argument('--limit', type=int, help='Number of previously unattempted publishers to scan')
+    p.add_argument('--max-requests', type=int, default=100)
+    p.add_argument('--max-bytes', type=int, default=32 * 1024 * 1024)
+    p.add_argument('--max-source-documents', type=int, default=60)
+    p.add_argument('--max-seconds', type=int, default=60)
+    p.add_argument('--no-browser', action='store_true', help='Disable headless recovery during batch scans')
+    p.add_argument('--retry-empty', action='store_true', help='Explicitly recheck previously attempted publishers with zero confirmed URLs')
+    p.add_argument('--learn', action='store_true', help='Permit normal Brain learning for direct scans')
+    p.add_argument('--confirm-authorized', action='store_true', help='Confirm you may access the queued publishers under their policies')
+    p.add_argument('--summary-only', action='store_true', help='Show existing journal without network access')
+    p.add_argument('--require-all', action='store_true', help='Exit 2 unless every candidate returned recent confirmed URLs')
+    args = p.parse_args(argv)
+    if not (1 <= args.hours <= 720 and 1 <= args.workers <= 8 and
+            (args.limit is None or args.limit > 0) and min(args.max_requests,args.max_bytes,args.max_source_documents,args.max_seconds) > 0):
+        p.error('Invalid validation limits')
+    if not args.summary_only and not args.confirm_authorized:
+        p.error('Review the catalog and confirm authorized access before live validation')
+    try:
+        queue = load_queue(args.catalog)
+        db = connect(args.journal)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        p.error(str(exc))
+    try:
+        done = {r[0] for r in db.execute('SELECT publisher FROM validations WHERE hours=?', (args.hours,))}
+        empty = {r[0] for r in db.execute('SELECT publisher FROM validations WHERE hours=? AND confirmed=0', (args.hours,))} if args.retry_empty else set()
+        pending = [url for url in queue if catalog_key(url) not in done or catalog_key(url) in empty]
+        if args.retry_empty:
+            pending = [url for url in pending if catalog_key(url) in empty]
+        if args.limit is not None:
+            pending = pending[:args.limit]
+        if not args.summary_only:
+            # Schedule at most one small group at a time; stop on interrupt
+            # without silently submitting hundreds of further network jobs.
+            print(f'Queued: {len(pending)}; already attempted: {len(done)}', flush=True)
+            with ThreadPoolExecutor(max_workers=args.workers) as executor:
+                for start in range(0, len(pending), args.workers):
+                    futures = {executor.submit(scan_one, url, args): url for url in pending[start:start + args.workers]}
+                    for future in as_completed(futures):
+                        row = future.result()
+                        record(db, row)
+                        print(f'{row[0]} | {row[3]} | {row[5]} confirmed | {row[9]:.0f} ms | {row[10]} HTTP', flush=True)
+        out = summary(db, queue, args.hours)
+        print(json.dumps(out, indent=2), flush=True)
+        return 2 if args.require_all and not out['all_publishers_returned_confirmed_urls'] else 0
+    finally:
+        db.close()
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

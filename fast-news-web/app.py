@@ -25,16 +25,26 @@ def target_url(value):
         if not ip.is_global: raise ValueError('Public addresses only')
     return value
 
-def scan(url, hours):
+SEARCH_MODES = {
+    'auto': [],
+    'direct': ['--direct-only'],
+    'fallback': ['--index-fallback'],
+    'index': ['--index-only'],
+    'feeds': ['--feeds-only'],
+}
+
+def scan(url, hours, mode='auto'):
     env = os.environ.copy()
     env.setdefault('FAST_NEWS_BRAIN_DB', str(ENGINE / 'data/brain.sqlite3'))
-    proc = subprocess.run([str(ENGINE / '.venv/bin/fast-news'), url, '--time', str(hours), '--json'], cwd=ENGINE, env=env, capture_output=True, text=True, timeout=150)
-    if proc.returncode: raise RuntimeError('Engine failed; check the engine installation and terminal logs.')
+    proc = subprocess.run([str(ENGINE / '.venv/bin/fast-news'), url, '--time', str(hours), '--json', *SEARCH_MODES[mode]], cwd=ENGINE, env=env, capture_output=True, text=True, timeout=170)
+    if proc.returncode:
+        print('Engine exit:', proc.returncode, proc.stderr[-2000:], flush=True)
+        raise RuntimeError('Engine failed; check the engine installation and terminal logs.')
     data = json.loads(proc.stdout)
     report = data['report']; articles = report.get('articles', [])
     confirmed = [a for a in articles if a.get('date_status') == 'CONFIRMED' and urlsplit(a.get('url','')).scheme in ('http','https')]
     confirmed.sort(key=lambda a: a.get('published_at') or '', reverse=True)
-    return {'articles': [{k:a.get(k) for k in ('title','url','published_at','discovery_method')} for a in confirmed], 'mode':report['mode'], 'status':report['status'], 'incomplete':report['incomplete'], 'coverage':report['coverage_status'], 'unknown':sum(a.get('date_status')=='UNKNOWN_DATE' for a in articles), 'metrics':report['metrics'], 'saved':data.get('brain_saved',False), 'warnings':report.get('errors',[])[:20]}
+    return {'articles': [{k:a.get(k) for k in ('title','url','published_at','discovery_method')} for a in confirmed], 'mode':report['mode'], 'status':report['status'], 'incomplete':report['incomplete'], 'coverage':report['coverage_status'], 'unknown':sum(a.get('date_status')=='UNKNOWN_DATE' for a in articles), 'metrics':report['metrics'], 'saved':data.get('brain_saved',False), 'browser':data.get('browser'), 'warnings':(report.get('errors',[])[:19] + (['Browser recovery: ' + str(data['browser'].get('status'))] if (data.get('browser') or {}).get('attempted') else [])), 'index':data.get('index')}
 
 class Handler(BaseHTTPRequestHandler):
     def respond(self, status, body, content_type='application/json'):
@@ -54,11 +64,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n=int(self.headers.get('Content-Length','0'))
             if not 0<n<=4096: raise ValueError('Invalid request size')
-            obj=json.loads(self.rfile.read(n)); url=target_url(obj['url']); hours=obj['hours']
+            obj=json.loads(self.rfile.read(n)); url=target_url(obj['url']); hours=obj['hours']; mode=obj.get('mode','auto')
+            if not isinstance(mode, str) or mode not in SEARCH_MODES: raise ValueError('Invalid search mode')
             if type(hours) is not int or not 1<=hours<=720: raise ValueError('Choose 1–720 hours')
         except (ValueError,TypeError,KeyError,AttributeError): return self.respond(400,{'error':'Enter a public website URL and 1–720 hours.'})
         if not LOCK.acquire(blocking=False): return self.respond(409,{'error':'A scan is already running.'})
-        try: self.respond(200,scan(url,hours))
+        try: self.respond(200,scan(url,hours,mode))
         except subprocess.TimeoutExpired: self.respond(504,{'error':'Engine timed out.'})
         except Exception as exc:
             print('Scan error:',repr(exc),flush=True); self.respond(502,{'error':'Engine failed. See web.log.'})

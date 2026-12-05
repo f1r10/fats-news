@@ -21,6 +21,17 @@ Open http://127.0.0.1:8790 in your browser.
 
 Enter a website URL, select the publication window and click Search News.
 
+## Search source
+
+- **Publisher (default):** normal adaptive direct discovery.
+- **Approved feeds only:** read the exact endpoints configured for the entered origin in `data/publisher-feeds.json` (repository root). No article-page crawling.
+- **Publisher + index fallback:** direct discovery first; query GDELT only when direct results are incomplete or empty.
+- **Index only:** query GDELT without contacting the publisher or writing Brain.
+
+Index links are visibly marked as independently observed, not confirmed publication
+records. The selected interval for them refers to the index observation timestamp.
+See [alternative sources](../docs/alternative-sources.md) for setup and limitations.
+
 ## Service management
 
 | Command | Description |
@@ -48,3 +59,5 @@ The service manager requires Linux, Bash, curl and uv.
 The service listens on localhost and allows one active scan at a time.
 Only scan authorized publishers and respect their access policies.
 Do not expose the service directly to the public internet.
+
+The Automatic mode also supports operator-configured JSON article collections in `data/publisher-json-sources.json`. See [Configured JSON sources](../docs/configured-json-sources.md).

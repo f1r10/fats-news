@@ -283,10 +283,18 @@ class NewsEngine:
                 allow_origin_change=False,
             )
 
+        from fats_news.discovery.publisher_catalog import catalog_sources
+        try:
+            hints = catalog_sources(homepage.policy)
+        except (ValueError, OSError) as exc:
+            # Invalid optional catalog data must not prevent ordinary discovery.
+            hints = []
+            homepage.errors.append(f"Publisher catalog: {exc}")
+
         result = await discover_sources(
             client,
 
-            list(dict.fromkeys(list(homepage.policy.authorized_source_roots) + homepage.candidate_urls)),
+            list(dict.fromkeys(list(homepage.policy.authorized_source_roots) + hints + homepage.candidate_urls)),
 
             homepage.policy,
 

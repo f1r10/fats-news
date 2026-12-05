@@ -10,6 +10,36 @@ Unlike a conventional crawler, Fast News does not need to explore the entire web
 
 **Status:** beta (`0.9.0b1`). No paid API, GPU, external AI service or database server is required. Coverage and speed depend on the publisher. The strict live acceptance gate has not passed.
 
+## Alternative sources for difficult publishers
+
+Operator-configured JSON article collections are also supported. See [Configured JSON sources](docs/configured-json-sources.md) for field mapping, standard CLI and web usage, and the limitations.
+
+Direct discovery remains the default for unconfigured publishers. An exact-origin
+entry in `data/publisher-feeds.json` routes ordinary CLI and web searches to the
+explicitly approved feeds; use `--direct-only` to run the original adaptive engine.
+For publishers with incomplete direct results,
+Fast News also supports explicit official-feed snapshots and an optional independent
+GDELT DOC 2.0 search index. No extra dependencies or API keys are required for these
+modes. Use the same options through the CLI or the web interface's **Search source** selector.
+
+```bash
+# Approved official feeds only (no article-page crawling)
+uv run fast-news https://publisher.example/ --time 24 --feeds-only \
+    --feed https://feeds.publisher.example/latest.xml
+
+# Independent index only (no publisher requests)
+uv run fast-news https://publisher.example/ --time 24 --index-only
+
+# Direct scan first, independent index only if incomplete or empty
+uv run fast-news https://publisher.example/ --time 24 --index-fallback
+```
+
+Index results are separately labelled `INDEX_DISCOVERED`, with `seen_at` rather than
+`published_at`. They are not confirmed publications and do not enter Brain or the
+strict acceptance metrics. For browser-based approved-feed searches, configure
+`data/publisher-feeds.json` locally. See [alternative source documentation](docs/alternative-sources.md)
+for exact configuration, resource limits, access rules, and interpretation.
+
 ## Quick start
 
 ### Requirements

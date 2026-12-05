@@ -22,6 +22,8 @@ FEED_TYPES = {
     "application/rss+xml",
     "application/atom+xml",
     "application/feed+json",
+    # Explicit alternate links may advertise a custom article collection.
+    "application/json",
     "application/vnd.api+json",
 }
 

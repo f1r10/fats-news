@@ -682,6 +682,30 @@ class BrainStore:
                     """
                 )
 
+    def get_browser_strategy(self, url: str) -> dict | None:
+        """Optional additive table; old databases need no destructive migration."""
+        key = site_key(url)
+        with closing(self._connect()) as con:
+            exists = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='browser_strategies'").fetchone()
+            if not exists:
+                return None
+            row = con.execute("SELECT hours,successes FROM browser_strategies WHERE site_key=?", (key,)).fetchone()
+            return dict(row) if row else None
+
+    def save_browser_strategy(self, url: str, hours: int) -> None:
+        if not 1 <= hours <= 720:
+            raise ValueError("Invalid browser strategy window")
+        key = site_key(url)
+        with closing(self._connect()) as con, con:
+            con.execute("CREATE TABLE IF NOT EXISTS browser_strategies (site_key TEXT PRIMARY KEY, hours INTEGER NOT NULL, successes INTEGER NOT NULL)")
+            con.execute("INSERT INTO browser_strategies VALUES (?,?,1) ON CONFLICT(site_key) DO UPDATE SET hours=MAX(hours,excluded.hours), successes=successes+1", (key,hours))
+
+    def clear_browser_strategy(self, url: str) -> None:
+        key = site_key(url)
+        with closing(self._connect()) as con, con:
+            if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='browser_strategies'").fetchone():
+                con.execute("DELETE FROM browser_strategies WHERE site_key=?", (key,))
+
     def get_alias(
         self,
         site_url: str,
@@ -975,8 +999,12 @@ class BrainStore:
                 "PRAGMA user_version"
             ).fetchone()[0]
 
+        with closing(self._connect()) as con:
+            browser_count = con.execute("SELECT COUNT(*) FROM browser_strategies").fetchone()[0] if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='browser_strategies'").fetchone() else 0
+
         return {
             "schema_version": version,
+            "browser_strategy_count": browser_count,
             **brain_limits(),
             "sites": row["sites"],
             "profile_bytes": row["profile_bytes"],

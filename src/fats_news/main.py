@@ -5,7 +5,12 @@ import json
 from dataclasses import asdict
 
 from fats_news.brain.store import BrainStore
-from fats_news.engine import NewsEngine
+from fats_news.engine import NewsEngine, EngineResult
+from fats_news.brain.planner import ExecutionPlan
+from fats_news.core.models import DiscoveryReport, ScanMode
+from fats_news.discovery.alternative_sources import approved_feeds, lookup_index, scan_approved_feeds
+from fats_news.discovery.structured_lists import load_json_lists
+from fats_news.discovery.automatic_recovery import automatic_scan
 
 
 def build_parser():
@@ -97,6 +102,21 @@ def build_parser():
                         help="Shared elapsed time limit per scan")
     parser.add_argument("--max-source-documents", type=int, default=150,
                         help="Shared source document limit per scan")
+
+    sources = parser.add_mutually_exclusive_group()
+    sources.add_argument("--direct-only", action="store_true",
+                         help="Use adaptive direct discovery even if approved feeds are configured")
+    sources.add_argument("--index-fallback", action="store_true",
+                         help="If direct discovery is incomplete or empty, query the independent GDELT index")
+    sources.add_argument("--index-only", action="store_true",
+                         help="Query GDELT only; do not contact the publisher or change Brain")
+    sources.add_argument("--feeds-only", action="store_true",
+                         help="Read explicitly approved publisher feeds without crawling article pages")
+    parser.add_argument("--feed", action="append", default=[],
+                        help="Approved HTTPS feed endpoint (repeat with --feeds-only); otherwise read local config")
+
+    parser.add_argument("--no-browser", action="store_true", help="Disable automatic browser recovery")
+    parser.add_argument("--open-on-failure", action="store_true", help="Open normal browser for manual review after automatic scan returns no confirmed news")
 
     return parser
 
@@ -320,26 +340,72 @@ def main():
            args.max_source_documents) <= 0:
         parser.error("Resource limits must be positive")
 
-    result = asyncio.run(
-        NewsEngine(max_requests=args.max_requests,
-                   max_total_bytes=args.max_bytes,
-                   max_elapsed_seconds=args.max_seconds,
-                   max_source_documents=args.max_source_documents).scan(
-            args.url,
-
-            hours=args.hours,
-
-            force_cold=args.cold,
-
-            force_audit=args.audit,
-
-            no_learn=args.no_learn,
-        )
-    )
+    if args.feed and not args.feeds_only:
+        parser.error("--feed requires --feeds-only")
+    if (args.index_only or args.feeds_only) and (args.cold or args.audit):
+        parser.error("--cold and --audit are for direct publisher discovery")
+    if (args.index_only or args.index_fallback) and args.hours > 720:
+        parser.error("Index lookup supports at most 720 hours")
+    limits = dict(max_requests=args.max_requests, max_total_bytes=args.max_bytes,
+                  max_elapsed_seconds=args.max_seconds, max_source_documents=args.max_source_documents)
+    index = None
+    browser = None
+    automatic_feeds = []
+    json_lists = []
+    if not any((args.direct_only, args.feeds_only, args.index_only,
+                args.index_fallback, args.cold, args.audit)):
+        try:
+            automatic_feeds = approved_feeds(args.url, optional=True)
+            json_lists = load_json_lists(args.url)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+    automatic = not any((args.direct_only, args.feeds_only, args.index_only,
+                         args.index_fallback, args.cold, args.audit, args.no_browser))
+    if args.open_on_failure and not automatic:
+        parser.error("--open-on-failure requires automatic browser mode")
+    if args.index_only:
+        index = asyncio.run(lookup_index(args.url, args.hours, max_requests=args.max_requests,
+            max_total_bytes=args.max_bytes, max_elapsed_seconds=args.max_seconds))
+        report = DiscoveryReport(args.url, index.checked_at, args.hours,
+                                 mode=ScanMode.INDEX, status="index_only", incomplete=True)
+        result = EngineResult(report=report, plan=ExecutionPlan(mode=ScanMode.INDEX),
+                              reasons=["direct_scan_not_requested"])
+    else:
+        configured = bool(args.feeds_only or automatic_feeds or json_lists)
+        async def normal(budget, now=None):
+            clock = {"now": now} if now is not None else {}
+            if configured:
+                feeds = automatic_feeds if json_lists else automatic_feeds or approved_feeds(args.url, args.feed)
+                report = await scan_approved_feeds(args.url, args.hours, feeds, **budget, **clock,
+                    **({"json_lists": json_lists} if json_lists else {}))
+                return EngineResult(report=report, plan=ExecutionPlan(mode=ScanMode.FEEDS),
+                    reasons=["configured_approved_feed_snapshots" if automatic_feeds or json_lists
+                             else "explicit_approved_feed_snapshots", "brain_unchanged"])
+            return await NewsEngine(**budget).scan(args.url, hours=args.hours, force_cold=args.cold,
+                force_audit=args.audit, no_learn=args.no_learn, **clock)
+        try:
+            if automatic:
+                result, browser = asyncio.run(automatic_scan(args.url, args.hours, limits, normal,
+                    no_learn=args.no_learn, prefer_browser=not configured, open_on_failure=args.open_on_failure))
+            else:
+                result = asyncio.run(normal(limits))
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        if args.index_fallback and (result.report.incomplete or not result.report.confirmed):
+            index = asyncio.run(lookup_index(result.report.target_url, args.hours,
+                now=result.report.checked_at, exclude=[a.url for a in result.report.confirmed],
+                max_requests=args.max_requests, max_total_bytes=args.max_bytes,
+                max_elapsed_seconds=args.max_seconds))
 
     if args.json:
 
         payload = asdict(result)
+        if browser is not None:
+            payload["browser"] = browser
+        if index is not None:
+            payload["index"] = asdict(index)
+            if args.limit is not None:
+                payload["index"]["articles"] = payload["index"]["articles"][:args.limit]
 
         if args.limit is not None:
 
@@ -365,6 +431,24 @@ def main():
             result,
             limit=args.limit,
         )
+        if browser is not None:
+            print("\n========== AUTOMATIC BROWSER ==========")
+            for k, v in browser.items():
+                print(f"{k}: {v}")
+        if index is not None:
+            print("\n========== INDEPENDENT INDEX RESULTS ==========")
+            print("Provider:", index.provider)
+            print("Status:", index.status)
+            print("INDEX_DISCOVERED:", len(index.articles))
+            print("Duration:", f"{index.metrics.duration_ms:.2f} ms")
+            print("HTTP requests:", index.metrics.http_requests)
+            print("Index timestamps are observation times, NOT publisher publication dates.")
+            for warning in index.warnings:
+                print("Warning:", warning)
+            for article in index.articles[:args.limit]:
+                print(article["seen_at"], "|", article["title"] or "(untitled)")
+                print(article["url"])
+
 
 
 if __name__ == "__main__":

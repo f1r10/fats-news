@@ -14,6 +14,9 @@ class ScanMode(StrEnum):
     COLD = "COLD"
     FAST = "FAST"
     RECOVERY = "RECOVERY"
+    FEEDS = "FEEDS"
+    INDEX = "INDEX"
+    BROWSER = "BROWSER"
 
 
 class SourceKind(StrEnum):

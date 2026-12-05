@@ -247,6 +247,7 @@ async def fetch_source(
                     response.url,
                     extra_limit=client.decoded_document_budget(),
                     account=client.account_decoded_document,
+                    allow_custom_json=policy.in_scope(response.url),
                 )
 
             except UnsupportedDocument:
@@ -308,6 +309,8 @@ async def fetch_source(
 
         warnings = []
         pagination_incomplete = False
+        if document.parser_id == 'inferred_json_list':
+            warnings.append(f"{url}: inferred JSON snapshot coverage is provisional")
 
         # Structured feeds may contain links to syndication partners or
         # advertisements. Only publisher-owned article URLs are results.

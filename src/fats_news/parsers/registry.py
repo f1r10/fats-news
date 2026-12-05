@@ -617,6 +617,7 @@ class ParserRegistry:
         *,
         extra_limit=None,
         account=None,
+        allow_custom_json=False,
     ) -> ParsedDocument:
 
         body = decode_document(body, extra_limit=extra_limit, account=account)
@@ -637,7 +638,10 @@ class ParserRegistry:
                 raise UnsupportedDocument("Invalid JSON") from exc
             if isinstance(data, dict) and "jsonapi" in data:
                 return parse_jsonapi_articles(data, base_url)
-            return parse_json_feed(body, base_url)
+            if not allow_custom_json or (isinstance(data, dict) and 'version' in data):
+                return parse_json_feed(body, base_url)
+            from fats_news.parsers.custom_json import infer_article_list
+            return infer_article_list(data, base_url)
 
         parser = etree.XMLParser(
             resolve_entities=False,
