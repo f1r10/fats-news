@@ -49,3 +49,11 @@ htmlcov/
 *.bak
 *.swp
 .~lock.*#
+
+
+# Web interface runtime files
+/fast-news-web/.web.pid
+/fast-news-web/web.log
+/fast-news-web/.venv/
+/fast-news-web/__pycache__/
+/fast-news-web/data/

@@ -350,3 +350,89 @@ Fast News is a URL discovery engine, not a complete web index, paywall bypass or
 - Release history: [CHANGELOG.md](CHANGELOG.md)
 - Security: [SECURITY.md](SECURITY.md)
 - License: no license has been declared in the repository at the time of this documentation. Public visibility does not itself grant an open-source license.
+
+
+## Web interface
+
+Fast News includes a lightweight Google-style browser interface.
+
+### Installation
+
+```bash
+git clone https://github.com/f1r10/fats-news.git
+cd fats-news
+uv python install 3.13
+uv sync --locked
+```
+
+### Start the web interface
+
+```bash
+./fast-news-web/start.sh start
+```
+
+Open **http://127.0.0.1:8790**.
+
+Enter a news website URL, select a publication window,
+and click **Search News**.
+
+### Features
+
+- Minimalist Google-style search interface.
+- Publication windows from 1 hour to 30 days.
+- Clickable article titles and URLs.
+- Publication timestamps.
+- Newest confirmed results first.
+- Results displayed in batches of 30.
+- Scan duration and discovery mode.
+- Brain learning status.
+- Scan diagnostics and incomplete-result warnings.
+- Responsive layout.
+- No separate database or additional web dependencies.
+
+### Service management
+
+| Command | Description |
+| --- | --- |
+| `./fast-news-web/start.sh` | Interactive menu |
+| `./fast-news-web/start.sh start` | Start |
+| `./fast-news-web/start.sh stop` | Stop |
+| `./fast-news-web/start.sh restart` | Restart |
+| `./fast-news-web/start.sh status` | Status |
+| `./fast-news-web/start.sh logs` | View logs |
+
+### Custom port
+
+```bash
+FAST_NEWS_WEB_PORT=8791 ./fast-news-web/start.sh start
+```
+
+Use the same port configuration for subsequent management commands.
+
+### Shared persistent Brain
+
+The CLI and web interface use the same SQLite Brain:
+
+`data/brain.sqlite3`
+
+Strategies learned through either interface are available to the other.
+The web interface does not create a separate article database.
+
+### Architecture
+
+```mermaid
+flowchart TD
+    A[Web Browser] --> B[Fast News Web]
+    B --> C[Fast News CLI]
+    D[Terminal] --> C
+    C --> E[Discovery Engine]
+    E <--> F[SQLite Brain]
+    E --> G[Publisher Sources]
+    G --> E
+```
+
+The web service is local-only and supports one active scan at a time.
+Publisher access policies and engine resource limits remain active.
+Confirmed results do not guarantee complete publisher coverage.
+
+See [Web component documentation](fast-news-web/README.md).
