@@ -1,0 +1,414 @@
+import asyncio
+import json
+
+from datetime import datetime, timezone
+from urllib.robotparser import RobotFileParser
+
+import httpx
+import pytest
+
+from fats_news.brain.models import (
+    SiteProfile,
+    URLPattern,
+)
+
+from fats_news.core.client import HTTPClient
+
+from fats_news.discovery.homepage import AccessPolicy
+
+from fats_news.discovery.articles import ArticleRequestBudget, extract_articles
+
+from fats_news.discovery.article_candidates import (
+    extract_html_links,
+    rank_candidates,
+)
+
+from fats_news.parsers.article import parse_article_html
+
+
+ROOT = "https://example.com/"
+URL = ROOT + "news/1"
+
+DATE = datetime(
+    2026, 12, 4, 12, 0,
+    tzinfo=timezone.utc,
+)
+
+
+def page(data, extra=""):
+
+    return (
+        '<html><head>'
+        '<script type="application/ld+json">'
+        + json.dumps(data)
+        + '</script>'
+        + extra
+        + '</head><body><h1>Title</h1></body></html>'
+    ).encode()
+
+
+def news_node(**kwargs):
+
+    return {
+        "@context": "https://schema.org",
+        "@type": "NewsArticle",
+        "headline": "News title",
+        "datePublished": "2026-12-04T12:00:00Z",
+        **kwargs,
+    }
+
+
+def test_jsonld_publication():
+
+    article = parse_article_html(
+        page(news_node()),
+        URL,
+    )
+
+    assert article.published_at == DATE
+
+    assert article.title == "News title"
+
+
+def test_jsonld_graph():
+
+    article = parse_article_html(
+        page({
+            "@graph": [
+                {"@type": "WebSite"},
+
+                news_node(url=URL),
+            ]
+        }),
+        URL,
+    )
+
+    assert article.published_at == DATE
+
+
+def test_modified_is_not_published():
+
+    article = parse_article_html(
+        page({
+            "@type": "NewsArticle",
+            "dateModified": "2026-12-04T12:00:00Z",
+        }),
+        URL,
+    )
+
+    assert article is not None
+
+    assert article.published_at is None
+
+
+def test_open_graph_publication():
+
+    article = parse_article_html(
+        b"""
+        <html><head>
+          <meta property="og:type" content="article">
+          <meta property="article:published_time"
+                content="2026-12-04T16:00:00+04:00">
+        </head></html>
+        """,
+        URL,
+    )
+
+    assert article.published_at == DATE
+
+
+def test_microdata_publication():
+
+    article = parse_article_html(
+        b"""
+        <html><body>
+          <article itemscope
+                   itemtype="https://schema.org/NewsArticle">
+            <h1>News</h1>
+            <time itemprop="datePublished"
+                  datetime="2026-12-04T12:00:00Z">
+            </time>
+          </article>
+        </body></html>
+        """,
+        URL,
+    )
+
+    assert article.published_at == DATE
+
+
+def test_conflicting_dates():
+
+    article = parse_article_html(
+        page(
+            news_node(),
+
+            '<meta property="article:published_time" '
+            'content="2026-12-04T11:00:00Z">',
+        ),
+        URL,
+    )
+
+    assert article.published_at is None
+
+    assert article.metadata["publication_conflict"]
+
+
+def test_equivalent_timezones_agree():
+
+    article = parse_article_html(
+        page(
+            news_node(),
+
+            '<meta property="article:published_time" '
+            'content="2026-12-04T16:00:00+04:00">',
+        ),
+        URL,
+    )
+
+    assert article.published_at == DATE
+
+
+def test_related_article_is_not_used():
+
+    article = parse_article_html(
+        page(news_node(url=ROOT + "news/other")),
+        URL,
+    )
+
+    assert article is None
+
+
+def test_ordinary_listing_is_not_article():
+
+    assert parse_article_html(
+        b"<html><body>Latest news</body></html>",
+        ROOT,
+    ) is None
+
+
+def test_same_origin_canonical():
+
+    article = parse_article_html(
+        page(
+            news_node(),
+
+            '<link rel="canonical" href="/news/canonical">',
+        ),
+        URL,
+    )
+
+    assert article.url == ROOT + "news/canonical"
+
+
+def test_external_canonical_is_not_used():
+
+    article = parse_article_html(
+        page(
+            news_node(),
+
+            '<link rel="canonical" '
+            'href="https://external.example/article">',
+        ),
+        URL,
+    )
+
+    assert article.url == URL
+
+
+def test_listing_links():
+
+    urls = extract_html_links(
+        b"""
+        <html><body>
+          <a href="/news/1">One</a>
+          <a href="/news/1#comments">Duplicate</a>
+          <a href="/news/2">Two</a>
+          <a href="/photo.jpg">Image</a>
+          <a href="https://other.example/news/3">Other</a>
+        </body></html>
+        """,
+        ROOT,
+    )
+
+    assert urls == [
+        ROOT + "news/1",
+        ROOT + "news/2",
+    ]
+
+
+def test_equal_score_links_preserve_dom_order():
+    body = b'<a href="/news/b">B</a><a href="/news/a">A</a>'
+    assert extract_html_links(body, ROOT) == [ROOT + "news/b", ROOT + "news/a"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_listing_candidates_use_one_scan_budget():
+    requested = []
+
+    async def handler(request):
+        requested.append(str(request.url))
+        return httpx.Response(200, content=page(news_node()))
+
+    policy = AccessPolicy(root_url=ROOT, allowed=True)
+    profile = SiteProfile(site_url=ROOT)
+    budget = ArticleRequestBudget(3)
+    async with HTTPClient(transport=httpx.MockTransport(handler)) as client:
+        results = await asyncio.gather(
+            extract_articles(client, policy, profile,
+                             [ROOT + "news/1", ROOT + "news/2"],
+                             max_candidates=2, request_budget=budget),
+            extract_articles(client, policy, profile,
+                             [ROOT + "news/1", ROOT + "news/3"],
+                             max_candidates=2, request_budget=budget),
+        )
+    assert set(requested) == {ROOT + f"news/{i}" for i in (1, 2, 3)}
+    assert len(requested) == 3
+    assert sum(len(result.attempted_urls) for result in results) == 3
+
+
+def test_pattern_ranking():
+
+    profile = SiteProfile(
+        site_url=ROOT,
+
+        url_patterns=(
+            URLPattern(
+                segments=("=news", ":numeric_id"),
+                support=100,
+            ),
+        ),
+    )
+
+    urls = rank_candidates(
+        [
+            ROOT + "contact",
+            ROOT + "news/1",
+        ],
+
+        profile,
+
+        limit=1,
+    )
+
+    assert urls == [URL]
+
+
+def test_exploration_reserve():
+
+    profile = SiteProfile(
+        site_url=ROOT,
+
+        url_patterns=(
+            URLPattern(
+                segments=("=news", ":numeric_id"),
+                support=100,
+            ),
+        ),
+    )
+
+    urls = rank_candidates(
+        [
+            ROOT + f"news/{i}"
+            for i in range(20)
+        ] + [
+            ROOT + "new-category/article"
+        ],
+
+        profile,
+
+        limit=5,
+    )
+
+    assert len(urls) == 5
+
+    assert ROOT + "new-category/article" in urls
+
+
+@pytest.mark.asyncio
+async def test_extraction_budget():
+
+    async def handler(request):
+
+        return httpx.Response(
+            200,
+
+            content=page(news_node()),
+        )
+
+    profile = SiteProfile(site_url=ROOT)
+
+    policy = AccessPolicy(
+        root_url=ROOT,
+        allowed=True,
+    )
+
+    async with HTTPClient(
+        transport=httpx.MockTransport(handler),
+    ) as client:
+
+        result = await extract_articles(
+            client,
+
+            policy,
+
+            profile,
+
+            [
+                ROOT + f"news/{i}"
+                for i in range(100)
+            ],
+
+            max_candidates=5,
+        )
+
+        assert client.metrics.http_requests == 5
+
+    assert len(result.articles) == 5
+
+
+@pytest.mark.asyncio
+async def test_robots_policy_is_respected():
+
+    async def handler(request):
+
+        return httpx.Response(
+            200,
+
+            content=page(news_node()),
+        )
+
+    robots = RobotFileParser()
+
+    robots.parse([
+        "User-agent: *",
+        "Disallow: /private/",
+    ])
+
+    policy = AccessPolicy(
+        root_url=ROOT,
+        allowed=True,
+        robots=robots,
+    )
+
+    async with HTTPClient(
+        transport=httpx.MockTransport(handler),
+    ) as client:
+
+        result = await extract_articles(
+            client,
+
+            policy,
+
+            SiteProfile(site_url=ROOT),
+
+            [
+                ROOT + "news/1",
+                ROOT + "private/news/2",
+                "https://other.example/news/3",
+            ],
+        )
+
+        assert client.metrics.http_requests == 1
+
+    assert len(result.articles) == 1

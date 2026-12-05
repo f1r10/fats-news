@@ -1,0 +1,51 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Runtime Brain databases
+data/*.sqlite3*
+
+
+# Release and runtime exclusions
+/data/
+/reports/
+/results/
+/logs/
+
+# Local benchmark reports
+/coverage_validation.json
+/release_benchmark*.json
+/final_acceptance*.json
+/round*_final_acceptance.json
+/fast_news_live_acceptance.json
+
+# Credentials
+.env
+.env.*
+!.env.example
+token.txt
+tokens.txt
+*.pem
+*.key
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+
+# Local caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.log
+*.bak
+*.swp
+.~lock.*#

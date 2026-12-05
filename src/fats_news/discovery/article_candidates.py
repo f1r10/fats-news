@@ -1,0 +1,286 @@
+from datetime import datetime, timezone
+from urllib.parse import urlsplit, unquote_plus
+
+from lxml import html
+
+from fats_news.brain.models import SiteProfile
+
+from fats_news.brain.patterns import (
+    article_candidate_score,
+)
+
+from fats_news.brain.store import site_key
+
+from fats_news.parsers.registry import normalize_url
+
+
+ASSET_SUFFIXES = (
+    ".jpg", ".jpeg", ".png", ".gif",
+    ".webp", ".svg", ".ico",
+    ".css", ".js", ".woff", ".woff2",
+    ".pdf", ".zip", ".gz",
+    ".mp3", ".mp4", ".xml",
+)
+
+
+def normalize_candidate(value, base_url):
+    url = normalize_url(value, base_url)
+
+    if not url:
+        return None
+
+    parsed = urlsplit(url)
+
+    query = "&".join(
+        part for part in parsed.query.split("&")
+        if not unquote_plus(
+            part.partition("=")[0]
+        ).lower().startswith("utm_")
+    )
+
+    return parsed._replace(query=query).geturl()
+
+
+def is_candidate(url, origin):
+
+    try:
+
+        if site_key(url) != site_key(origin):
+            return False
+
+        path = urlsplit(url).path.lower()
+
+    except ValueError:
+        return False
+
+    return bool(
+        path.strip("/")
+        and not path.endswith(ASSET_SUFFIXES)
+    )
+
+
+def extract_html_links(
+    body: bytes,
+    base_url: str,
+) -> list[str]:
+
+    if not body.strip():
+        return []
+
+    try:
+
+        document = html.fromstring(
+            body,
+
+            parser=html.HTMLParser(
+                recover=True,
+                no_network=True,
+            ),
+        )
+
+    except (ValueError, TypeError):
+
+        return []
+
+    result = {}
+
+    for element in document.xpath("//a[@href]"):
+
+        if "next" in element.get("rel", "").lower().split():
+            continue
+
+        url = normalize_candidate(element.get("href"), base_url)
+
+        if not url or not is_candidate(url, base_url):
+            continue
+
+        ancestors = {
+            node.tag for node in element.iterancestors()
+            if isinstance(node.tag, str)
+        }
+
+        title = " ".join(element.text_content().split())
+        leaf = urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]
+
+        score = 0
+
+        if ancestors & {"h1", "h2", "h3", "h4"}:
+            score += 10
+
+        if element.xpath(".//h1 | .//h2 | .//h3 | .//h4"):
+            score += 10
+
+        if "article" in ancestors:
+            score += 8
+
+        if len(title) >= 25:
+            score += 4
+
+        if len(leaf) >= 20:
+            score += 3
+
+        if leaf.count("-") >= 2:
+            score += 3
+
+        if leaf.isdigit():
+            score += 3
+
+        if "main" in ancestors:
+            score += 6
+
+        if leaf.rsplit(".", 1)[0].isdigit():
+            score += 5
+
+        if ancestors & {"aside", "header"}:
+            score -= 6
+
+        if ancestors & {"nav", "footer"}:
+            score -= 10
+
+        result[url] = max(score, result.get(url, score))
+
+    # Python's stable sort preserves DOM order for equal scores. URL is a
+    # final deterministic key if a caller supplies links from another source.
+    dom_rank = {url: rank for rank, url in enumerate(result)}
+    return sorted(result, key=lambda url: (-result[url], dom_rank[url], url))
+
+
+def rank_candidates(
+    urls,
+    profile: SiteProfile,
+    *,
+    lastmods=None,
+    limit=40,
+) -> list[str]:
+    """
+    Rank article candidates using learned URL patterns.
+
+    Sitemap lastmod is only a ranking hint.
+    Unmatched URLs retain a bounded exploration budget.
+    """
+
+    if limit < 1:
+
+        raise ValueError("Invalid candidate budget")
+
+    lastmods = lastmods or {}
+
+    candidates = {}
+
+    for value in urls:
+
+        url = normalize_candidate(
+            value,
+            profile.site_url,
+        )
+
+        if url and is_candidate(
+            url, profile.site_url
+        ):
+
+            candidates.setdefault(url, len(candidates))
+
+    def modification_time(url):
+
+        value = lastmods.get(url)
+
+        if not isinstance(value, datetime):
+
+            return 0.0
+
+        if value.utcoffset() is None:
+
+            return 0.0
+
+        return value.astimezone(
+            timezone.utc
+        ).timestamp()
+
+    scored = [
+        (
+            url,
+
+            article_candidate_score(
+                profile,
+                url,
+            ),
+
+            modification_time(url),
+            candidates[url],
+        )
+
+        for url in candidates
+    ]
+
+    matched = sorted(
+        (item for item in scored if item[1] > 0),
+
+        key=lambda item: (-item[2], -item[1], item[3], item[0]),
+    )
+
+    unmatched = sorted(
+        (item for item in scored if item[1] == 0),
+
+        key=lambda item: (-item[2], item[3], item[0]),
+    )
+
+    def diversified(items, count):
+        if count <= 0 or len(items) <= count:
+            return items[:max(0, count)]
+        # Reserve a small part of the actual candidate budget for distinct
+        # repeated URL sections. A path is a scheduling hint, not a date or
+        # proof of publisher taxonomy. Preserve the strongest candidates.
+        from collections import Counter
+        def section(item):
+            parts = [p for p in urlsplit(item[0]).path.split('/') if p]
+            return parts[0] if len(parts) >= 2 else None
+        counts = Counter(section(item) for item in items)
+        seen = set()
+        selected = []
+        quota = max(1, count // 4)
+        for item in items:
+            key = section(item)
+            if key is not None and counts[key] >= 2 and key not in seen:
+                selected.append(item)
+                seen.add(key)
+                if len(selected) >= quota:
+                    break
+        taken = {item[0] for item in selected}
+        selected.extend(item for item in items if item[0] not in taken)
+        return selected[:count]
+
+    # Keep approximately 20% of the budget for
+    # unknown structures, when alternatives exist.
+    reserve = min(
+        len(unmatched),
+        limit // 5,
+    )
+
+    selected = diversified(matched, limit - reserve)
+
+    remaining = limit - len(selected)
+
+    selected.extend(
+        diversified(unmatched, remaining)
+    )
+
+    remaining = limit - len(selected)
+
+    if remaining > 0:
+
+        already = {item[0] for item in selected}
+        selected.extend([item for item in matched if item[0] not in already][:remaining])
+
+    return [
+        url for url, _, _, _ in selected
+    ]
+
+
+def advertised_html_next(body: bytes, base_url: str) -> list[str]:
+    """Only explicit publisher navigation, never guessed page parameters."""
+    document = html.fromstring(body, parser=html.HTMLParser(no_network=True, recover=True))
+    return list(dict.fromkeys(
+        url for node in document.xpath("//a[@href][@rel] | //link[@href][@rel]")
+        if "next" in node.get("rel", "").lower().split()
+        and (url := normalize_url(node.get("href"), base_url)) is not None
+    ))

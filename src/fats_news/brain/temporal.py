@@ -1,0 +1,174 @@
+import math
+import os
+
+from collections import defaultdict
+from datetime import datetime, timedelta
+
+from fats_news.brain.models import SiteProfile
+from fats_news.discovery.sources import SourceDiscovery
+from fats_news.parsers.dates import parse_publication_date
+
+
+def boundary_tolerance(hours: int) -> float:
+
+    configured = float(
+        os.getenv(
+            "FAST_NEWS_TEMPORAL_TOLERANCE_HOURS",
+            "1.0",
+        )
+    )
+
+    if not math.isfinite(configured) or configured < 0:
+        raise ValueError("Invalid temporal tolerance")
+
+    if hours <= 0:
+        raise ValueError("Invalid time window")
+
+    # Maximum 2% of the requested window.
+    return min(configured, hours * 0.02)
+
+
+def horizon_supports(
+    horizon: float,
+    hours: int,
+) -> bool:
+
+    return (
+        math.isfinite(horizon)
+        and horizon > 0
+        and horizon >= hours - boundary_tolerance(hours)
+    )
+
+
+def learned_horizon_supports(
+    profile: SiteProfile,
+    hours: int,
+) -> bool:
+    """
+    Evaluate historical evidence for planning.
+
+    Historical horizon is not a coverage guarantee.
+    """
+
+    if not profile.primary_sources:
+        return False
+
+    return all(
+        horizon_supports(
+            source.observed_window_hours,
+            hours,
+        )
+        for source in profile.primary_sources
+    )
+
+
+def live_horizon_supports(
+    profile: SiteProfile,
+    discovery: SourceDiscovery,
+    *,
+    checked_at: datetime,
+    hours: int,
+) -> bool:
+    """
+    Validate the current temporal horizon independently
+    for every learned primary source.
+
+    No historical article data is required.
+    """
+
+    if discovery.truncated:
+        return False
+
+    if not profile.primary_sources:
+        return False
+
+    if (
+        checked_at.tzinfo is None
+        or checked_at.utcoffset() is None
+    ):
+        raise ValueError("Scan time must be timezone-aware")
+
+    observations = {
+        item.url: item
+        for item in discovery.observations
+    }
+
+    aliases = {
+        item.final_url: item.url
+        for item in observations.values()
+        if item.final_url
+    }
+
+    def resolve(url):
+
+        if url in observations:
+            return url
+
+        return aliases.get(url, url)
+
+    pagination = defaultdict(set)
+
+    for edge in discovery.edges:
+
+        if edge.relation == "pagination":
+
+            pagination[resolve(edge.parent_url)].add(
+                resolve(edge.child_url)
+            )
+
+    cutoff = checked_at - timedelta(hours=hours)
+
+    for source in profile.primary_sources:
+
+        dates = []
+
+        pending = [source.url]
+
+        visited = set()
+
+        while pending:
+
+            url = pending.pop()
+
+            if url in visited:
+                continue
+
+            visited.add(url)
+
+            observation = observations.get(url)
+
+            if observation is None or not observation.success:
+                return False
+
+            for article in discovery.source_articles.get(
+                url, ()
+            ):
+
+                published = parse_publication_date(
+                    article.published_at
+                )
+
+                if (
+                    published is not None
+                    and published <= checked_at
+                ):
+                    dates.append(published)
+
+            pending.extend(
+                pagination.get(url, ())
+            )
+
+        if not dates:
+            return False
+
+        if not any(date >= cutoff for date in dates):
+            return False
+
+        horizon = (
+            checked_at - min(dates)
+        ).total_seconds() / 3600
+
+        if not horizon_supports(horizon, hours):
+            return False
+
+    return True
