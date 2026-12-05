@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from lxml import html
 
 from fats_news.core.models import Article
-from fats_news.parsers.dates import parse_publication_date
+from fats_news.parsers.dates import parse_publication_date, parse_display_timestamp
 from fats_news.discovery.article_candidates import normalize_candidate
 
 
@@ -97,6 +97,10 @@ def local_timestamp(value, *, calendar=None):
     except ValueError:
         pass
 
+    display = parse_display_timestamp(value)
+    if display is not None and display.tzinfo is None:
+        return display
+
     numeric = re.fullmatch(
         r"(\d{4})[./-](\d{1,2})[./-](\d{1,2})"
         r"[, ]+\s*(\d{1,2}):(\d{2})",
@@ -173,7 +177,13 @@ def date_values(container):
 
         properties = node.get("itemprop", "").split()
 
-        if classes & {"modified", "updated", "update"}:
+        # Modification labels on enclosing elements must not leak into publication evidence.
+        if any(
+            set(re.split(r"[\s_-]+", part.get("class", "").lower()))
+            & {"modified", "updated", "update"}
+            or "dateModified" in part.get("itemprop", "").split()
+            for part in (node, *node.iterancestors())
+        ):
             continue
 
         if "dateModified" in properties:
@@ -182,7 +192,7 @@ def date_values(container):
         if not (
             "datePublished" in properties
             or node.tag == "time"
-            or classes & {"date", "published"}
+            or classes & {"date", "published", "pubdate", "tarix"}
         ):
             continue
 
@@ -291,7 +301,7 @@ def parse_listing_html(body, base_url):
     found = listing_jsonld(document, base_url)
 
     for card in document.xpath(
-        "//article | //li | //div[@class]"
+        "//article | //li | //div[@class] | //a[@href][.//time or .//*[@itemprop='datePublished']]"
     ):
 
         if card.xpath(
@@ -305,7 +315,7 @@ def parse_listing_html(body, base_url):
 
             if not re.search(
                 r"article[-_ ]?item|news[-_ ]?item|"
-                r"post[-_ ]?item|[-_ ]card\b",
+                r"post[-_ ]?item|[-_ ]card\b|news[-_ ]?(?:box|block)\b",
                 classes,
             ):
                 continue
@@ -317,7 +327,15 @@ def parse_listing_html(body, base_url):
 
         links = {}
 
-        for node in card.xpath(".//a[@href]"):
+        # When a card wraps the headline link itself, include that link too.
+        # A unique headline URL is stronger than category/tag navigation links.
+        anchors = card.xpath("self::a[@href] | .//a[@href]")
+        headline_anchors = [a for a in anchors if a.xpath(
+            "ancestor::h2 | ancestor::h3 | ancestor::h4 | .//h2 | .//h3 | .//h4"
+        )]
+        if headline_anchors:
+            anchors = headline_anchors
+        for node in anchors:
 
             url = normalize_candidate(
                 node.get("href"), base_url

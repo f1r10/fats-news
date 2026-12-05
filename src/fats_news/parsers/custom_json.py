@@ -11,7 +11,7 @@ import unicodedata
 from urllib.parse import urljoin, urlsplit
 
 from fats_news.core.models import Article, SourceKind
-from fats_news.parsers.dates import parse_publication_date
+from fats_news.parsers.registry import publisher_publication
 
 MAX_ROWS = 2000
 MAX_NODES = 128
@@ -69,9 +69,9 @@ def _at(row, path):
     return row
 
 
-def _timestamp(value):
+def _timestamp(value, url):
     if isinstance(value, str):
-        return parse_publication_date(value), 'text'
+        return publisher_publication(value, url), 'text'
     if type(value) not in (int, float):
         return None, None
     # Distinguish Unix seconds from milliseconds by non-overlapping date
@@ -136,7 +136,7 @@ def infer_article_list(data, base_url):
             title = clean_text(_at(row, title_path))
             if title:
                 title = ' '.join(''.join(c for c in title if unicodedata.category(c) not in ('Cc', 'Cf')).split())
-            dt, unit = _timestamp(_at(row, date_path))
+            dt, unit = _timestamp(_at(row, date_path), url or base_url)
             if not url or not title or dt is None:
                 break
             units.add(unit)

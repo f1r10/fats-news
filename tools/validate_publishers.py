@@ -13,6 +13,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 
 from fats_news.discovery.publisher_catalog import catalog_key, load_catalog
@@ -69,6 +70,37 @@ def failure_row(url, hours, status, elapsed):
             'UNKNOWN', 0, 0, 1, 'unverified', elapsed * 1000, 0, 0, 0, 1)
 
 
+def write_diagnostics(directory, url, hours, payload):
+    """Optional bounded local diagnostic evidence; no article lists or bodies."""
+    report = payload['report']
+    counts = {}
+    for article in report.get('articles', []):
+        status = article.get('date_status', 'UNKNOWN_DATE')
+        counts[status] = counts.get(status, 0) + 1
+    browser = payload.get('browser') or {}
+    trace = report.get('source_trace', [])
+    data = {
+        'publisher': catalog_key(url), 'target_url': report.get('target_url', url),
+        'hours': hours, 'checked_at': report.get('checked_at'), 'status': report.get('status'),
+        'counts': counts, 'metrics': report.get('metrics', {}),
+        'diagnostic_counts': report.get('diagnostic_counts', {}),
+        'warnings': [str(value)[:1000] for value in report.get('errors', [])[:40]],
+        'sources': trace[:60], 'source_trace_truncated': len(trace) > 60,
+        'external_source_hints': report.get('external_source_hints', [])[:32],
+        'browser': {key: browser.get(key) for key in ('attempted','status','route','unverified_candidates')},
+    }
+    directory.mkdir(parents=True, exist_ok=True)
+    destination = directory / f'{catalog_key(url)}.{hours}h.json'
+    fd, name = tempfile.mkstemp(prefix='.diagnostic-', dir=directory)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+        os.replace(name, destination)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
 def scan_one(url, args):
     started = time.monotonic()
     command = [sys.executable, '-m', 'fats_news.main', url, '--time', str(args.hours), '--json',
@@ -84,7 +116,14 @@ def scan_one(url, args):
         proc = subprocess.run(command, env=env, capture_output=True, timeout=args.max_seconds + 20)
         if proc.returncode != 0:
             return failure_row(url, args.hours, 'cli_failure', time.monotonic() - started)
-        return reduce_report(url, args.hours, json.loads(proc.stdout))
+        payload = json.loads(proc.stdout)
+        row = reduce_report(url, args.hours, payload)
+        if getattr(args, 'diagnostics_dir', None):
+            try:
+                write_diagnostics(args.diagnostics_dir, url, args.hours, payload)
+            except OSError as exc:
+                print(f'Diagnostic write failed for {catalog_key(url)}: {type(exc).__name__}', file=sys.stderr, flush=True)
+        return row
     except subprocess.TimeoutExpired:
         return failure_row(url, args.hours, 'cli_timeout', time.monotonic() - started)
     except (ValueError, KeyError, TypeError, OSError):
@@ -125,6 +164,8 @@ def main(argv=None):
     p.add_argument('--max-seconds', type=int, default=60)
     p.add_argument('--no-browser', action='store_true', help='Disable headless recovery during batch scans')
     p.add_argument('--retry-empty', action='store_true', help='Explicitly recheck previously attempted publishers with zero confirmed URLs')
+    p.add_argument('--retry-status', action='append', default=[], help='Restrict --retry-empty to a previous status; repeat for multiple statuses')
+    p.add_argument('--diagnostics-dir', type=Path, help='Optional local per-publisher source diagnostics (no article lists)')
     p.add_argument('--learn', action='store_true', help='Permit normal Brain learning for direct scans')
     p.add_argument('--confirm-authorized', action='store_true', help='Confirm you may access the queued publishers under their policies')
     p.add_argument('--summary-only', action='store_true', help='Show existing journal without network access')
@@ -133,6 +174,8 @@ def main(argv=None):
     if not (1 <= args.hours <= 720 and 1 <= args.workers <= 8 and
             (args.limit is None or args.limit > 0) and min(args.max_requests,args.max_bytes,args.max_source_documents,args.max_seconds) > 0):
         p.error('Invalid validation limits')
+    if args.retry_status and not args.retry_empty:
+        p.error('--retry-status requires --retry-empty')
     if not args.summary_only and not args.confirm_authorized:
         p.error('Review the catalog and confirm authorized access before live validation')
     try:
@@ -142,7 +185,8 @@ def main(argv=None):
         p.error(str(exc))
     try:
         done = {r[0] for r in db.execute('SELECT publisher FROM validations WHERE hours=?', (args.hours,))}
-        empty = {r[0] for r in db.execute('SELECT publisher FROM validations WHERE hours=? AND confirmed=0', (args.hours,))} if args.retry_empty else set()
+        empty = {r[0] for r in db.execute('SELECT publisher,status FROM validations WHERE hours=? AND confirmed=0', (args.hours,))
+                 if not args.retry_status or r[1] in args.retry_status} if args.retry_empty else set()
         pending = [url for url in queue if catalog_key(url) not in done or catalog_key(url) in empty]
         if args.retry_empty:
             pending = [url for url in pending if catalog_key(url) in empty]

@@ -14,6 +14,59 @@ ISO_TIME_PATTERN = re.compile(
 )
 
 
+# Full, unambiguous publisher display timestamps; never infer missing day/year/time.
+_DISPLAY_MONTHS = {
+    name: i
+    for names in (
+        "yanvar fevral mart aprel may iyun iyul avqust sentyabr oktyabr noyabr dekabr",
+        "января февраля марта апреля мая июня июля августа сентября октября ноября декабря",
+        "ocak şubat mart nisan mayıs haziran temmuz ağustos eylül ekim kasım aralık",
+    )
+    for i, name in enumerate(names.split(), 1)
+}
+_CLOCK = r"(?P<h>[0-9]{1,2}):(?P<m>[0-9]{2})(?::(?P<s>[0-9]{2}))?"
+_DMY = r"(?P<d>[0-9]{1,2})\.(?P<mon>[0-9]{1,2})\.(?P<y>(?:19|20)[0-9]{2})"
+_DISPLAY = (
+    re.compile(_DMY + r"[, ]+" + _CLOCK),
+    re.compile(_CLOCK + r"[, ]+" + _DMY),
+    re.compile(r"(?P<d>[0-9]{1,2}) (?P<name>[^\W\d_]+) (?P<y>(?:19|20)[0-9]{2})[, ]+" + _CLOCK),
+)
+_OFFSET = re.compile(r"(?:\s*\(UTC\s*(?P<wrapped>[+-][0-9]{2}:[0-9]{2})\)|\s+(?:UTC\s*)?(?P<plain>[+-][0-9]{2}:?[0-9]{2})|\s+Z)$", re.I)
+
+
+def parse_display_timestamp(value: str) -> datetime | None:
+    if not isinstance(value, str) or len(value) > 160:
+        return None
+    text = " ".join(value.split()).lower().replace("i\u0307", "i")
+    offset = _OFFSET.search(text)
+    zone = None
+    if offset:
+        raw = offset.group("wrapped") or offset.group("plain")
+        if raw is None:
+            zone = timezone.utc
+        else:
+            digits = raw[1:].replace(":", "")
+            h, m = int(digits[:2]), int(digits[2:])
+            if h > 23 or m > 59:
+                return None
+            zone = timezone(timedelta(minutes=(h * 60 + m) * (-1 if raw[0] == "-" else 1)))
+        text = text[:offset.start()].rstrip()
+    for pattern in _DISPLAY:
+        match = pattern.fullmatch(text)
+        if not match:
+            continue
+        g = match.groupdict()
+        month = int(g["mon"]) if g.get("mon") else _DISPLAY_MONTHS.get(g.get("name"))
+        if month is None:
+            return None
+        try:
+            return datetime(int(g["y"]), month, int(g["d"]), int(g["h"]),
+                            int(g["m"]), int(g.get("s") or 0), tzinfo=zone)
+        except ValueError:
+            return None
+    return None
+
+
 def parse_publication_date(
     value: str | datetime | None,
     *,
@@ -45,6 +98,9 @@ def parse_publication_date(
                 result = isoparse(value)
             except (ValueError, TypeError, OverflowError):
                 pass
+
+        if result is None:
+            result = parse_display_timestamp(value)
 
         if result is None:
             try:

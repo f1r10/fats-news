@@ -1,7 +1,7 @@
 import re
 
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit, parse_qs, urlencode
 from urllib.robotparser import RobotFileParser
 
 from lxml import html
@@ -271,16 +271,15 @@ async def discover_robots(
 
         key, separator, value = line.partition(":")
 
-        if not separator:
+        if separator and key.strip().lower() == "sitemap":
+            sitemap_value = value.strip()
+        elif re.fullmatch(r"https?://[^\s]+/[^\s]*sitemap[^\s]*\.xml(?:\.gz)?", line, re.I):
+            # Some publishers list a bare sitemap URL on a line of robots.txt.
+            sitemap_value = line
+        else:
             continue
 
-        if key.strip().lower() != "sitemap":
-            continue
-
-        url = normalize_url(
-            value.strip(),
-            root,
-        )
+        url = normalize_url(sitemap_value, root)
 
         if url:
             policy.record_external_hint(url)
@@ -370,11 +369,31 @@ async def fetch_canonical_homepage(
 
 
 
+def advertised_wordpress_posts(api_root):
+    """Use the publisher's standard REST-root advertisement, not a CMS guess."""
+    parsed = urlsplit(api_root)
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    if params == {"rest_route": ["/"]}:
+        route = {"rest_route": "/wp/v2/posts"}
+        path = parsed.path
+    elif not parsed.query and parsed.path.rstrip("/").endswith("/wp-json"):
+        route = {}
+        path = parsed.path.rstrip("/") + "/wp/v2/posts"
+    else:
+        return None
+    route.update(per_page=100, orderby="date", order="desc", _fields="id,date_gmt,link,title")
+    return parsed._replace(path=path, query=urlencode(route), fragment="").geturl()
+
+
 def is_feed_endpoint(element, url):
     path = urlsplit(url).path.lower().rstrip("/")
     tokens = set(re.split(r"[/_.-]+", path))
     media = element.get("type", "").lower().split(";", 1)[0].strip()
+    query = parse_qs(urlsplit(url).query)
     return (media in FEED_TYPES or path.endswith((".rss", ".atom"))
+            or path.rsplit("/", 1)[-1] == "rss.php"
+            or (query.get("feed") in (["rss"], ["rss2"], ["atom"]))
+            or (query.get("do") == ["rss"] and path.rsplit("/", 1)[-1] in ("", "index.php"))
             or (bool(tokens & {"rss", "atom", "feed", "feeds"})
                 and (path.endswith(".xml") or path.rsplit("/", 1)[-1] in {"rss", "atom", "feed"})))
 
@@ -486,6 +505,7 @@ async def discover_homepage(
     canonical_hints = set(policy.canonical_source_urls)
     alias_navigation = {}
     directory_urls = set()
+    cms_fallbacks = []
 
     if policy.permits(root):
 
@@ -537,6 +557,23 @@ async def discover_homepage(
                         and policy.in_scope(candidate_base)
                     ):
                         base_url = candidate_base
+
+                # WordPress advertises its REST root in a standard HTML link or HTTP Link header.
+                wp_roots = [element.get("href") for element in document.xpath("//head/link[@href][@rel]")
+                            if "https://api.w.org/" in element.get("rel", "").lower().split()]
+                header = response.headers.get("link", "")
+                wp_roots.extend(re.findall(r'<([^<>]+)>\s*;\s*rel\s*=\s*["\']https://api\.w\.org/["\']', header, re.I))
+                for value in dict.fromkeys(wp_roots):
+                    endpoint = normalize_url(value, base_url)
+                    candidate = advertised_wordpress_posts(endpoint) if endpoint else None
+                    if candidate and policy.permits(candidate):
+                        result.feed_urls.append(candidate)
+                    elif candidate:
+                        policy.record_external_hint(candidate)
+                generator = document.xpath('//head/meta[translate(@name,"ABCDEFGHIJKLMNOPQRSTUVWXYZ","abcdefghijklmnopqrstuvwxyz")="generator"]/@content')
+                if any(value.lower().strip().startswith("datalife engine") for value in generator):
+                    # Only one extra candidate for positively identified DLE pages.
+                    cms_fallbacks.append("/engine/rss.php")
 
                 for element in document.xpath(
                     "//link[@href]"
@@ -696,7 +733,7 @@ async def discover_homepage(
     # ümumi endpoint namizədləri əlavə edilir.
     if not result.candidate_urls:
 
-        for path in COMMON_SOURCE_PATHS:
+        for path in (*cms_fallbacks, *COMMON_SOURCE_PATHS):
 
             url = normalize_url(path, root)
 

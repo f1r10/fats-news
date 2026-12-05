@@ -19,6 +19,7 @@ from fats_news.parsers.registry import (
     ParserRegistry,
     UnsupportedDocument,
     normalize_url,
+    is_wordpress_posts,
 )
 
 
@@ -39,7 +40,7 @@ def source_priority(url, now, hours, lastmod=None):
     """Ranking heuristic; never a publication-date proof."""
 
     path = urlsplit(url).path.lower()
-    score = 0
+    score = 65 if is_wordpress_posts(url) else 0
 
     if any(word in path for word in ("rss", "atom", "feed")):
         score += 55
@@ -986,7 +987,7 @@ async def discover_sources(
             if (
                 wordpress_parents
                 and not wordpress_ready
-                and wordpress_endpoint not in scheduled
+                and not any(is_wordpress_posts(value) for value in scheduled)
                 and policy.permits(wordpress_endpoint)
             ):
 
