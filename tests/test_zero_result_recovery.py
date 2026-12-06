@@ -168,3 +168,41 @@ async def test_multiple_undated_catalog_lists_leave_room_for_other_roots():
     assert result.pagination_incomplete and result.truncated
     assert not any('page=4' in url for url in calls)
     assert any('undated listing pagination deferred' in msg for msg in result.errors)
+
+
+def test_baseline_empty_groups_do_not_recontact_restricted_sites(tmp_path):
+    from tools.validate_publishers import connect, record, failure_row, baseline_empty_queue
+    roots = ['https://first.example/', 'https://second.example/', 'https://third.example/']
+    journal = tmp_path/'old.sqlite3'
+    db = connect(journal)
+    for root, status in zip(roots, ('extraction_failure', 'access_challenge', 'resource_limit')):
+        record(db, failure_row(root, 24, status, 1))
+    db.close()
+    assert baseline_empty_queue(roots, journal, 24, group='direct') == [roots[0], roots[2]]
+    assert baseline_empty_queue(roots, journal, 24, group='index') == [roots[1]]
+
+
+@pytest.mark.asyncio
+async def test_index_batch_stops_on_rate_limit_and_never_promotes_seen_dates(tmp_path):
+    import sqlite3
+    from types import SimpleNamespace
+    from tools.validate_index_recovery import SCHEMA, run, summarize
+    roots = ['https://first.example/', 'https://second.example/', 'https://third.example/']
+    calls, pauses = [], []
+
+    async def lookup(url, hours, *, now):
+        calls.append(url)
+        return SimpleNamespace(checked_at=now, status='index_results' if len(calls)==1 else 'index_rate_limited',
+            matched_count=5 if len(calls)==1 else 0, capped=False,
+            metrics=SimpleNamespace(http_requests=2, duration_ms=25))
+
+    async def sleep(value):
+        pauses.append(value)
+
+    with sqlite3.connect(tmp_path/'index.sqlite3') as db:
+        db.execute(SCHEMA)
+        await run(roots, db, 24, lookup=lookup, sleep=sleep)
+        out = summarize(roots, db, 24)
+    assert calls == roots[:2] and pauses == [15]
+    assert out['remaining'] == 1 and out['index_discovered_sum'] == 5
+    assert out['confirmed_publication_count'] == 0 and out['publisher_requests'] == 0

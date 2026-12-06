@@ -64,3 +64,7 @@ Explicit catalog listings carrying misleading undated `og:type=article` metadata
 Validation diagnostics now report aggregate `unknown_date_reasons` from available transient metadata. No raw article timestamps, article list, or title is added. A missing reason is not proof of absence of a publisher timestamp; the parser may not have recognized the field.
 
 For multiple early catalog listing roots, undated HTML pagination is provisionally deferred after two additional advertised pages, leaving the shared request budget for article metadata verification and other roots. Dated listings and explicit broad scans keep the ordinary pagination rules. Learned HTML sources retain the category-versus-leaf disambiguation used during initial discovery.
+
+### Retest the zero-result inventory without repeating access challenges
+
+Use a new validation journal and `--baseline-journal OLD --baseline-empty` to select previously zero-result publishers in recoverable non-access statuses. Known challenge, denial, robots and rate-limit statuses are excluded. For independent index observations, run `python -m tools.validate_index_recovery --catalog CATALOG --baseline-journal OLD --journal INDEX --confirm-authorized`. That tool is sequential, waits at least 15 seconds between lookups, stops on provider failure or rate limits, and stores counts in a separate journal. No publisher requests are made, and index seen timestamps never become confirmed publication dates. This is a separate optional diagnostic, not a way to prove complete publication coverage.

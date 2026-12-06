@@ -58,6 +58,26 @@ def select_queue(queue, sites):
     return list(found.values())
 
 
+ACCESS_STATUSES = frozenset({
+    'access_challenge', 'access_denied', 'robots_unavailable_or_restricted',
+    'browser_access_restricted', 'browser_policy_blocked', 'rate_limited',
+})
+RETEST_STATUSES = frozenset({
+    'extraction_failure', 'resource_limit', 'source_limit', 'pagination_incomplete',
+    'provisional_results', 'unknown_dates', 'no_recent_observed', 'timeout',
+    'server_unavailable', 'browser_no_confirmed', 'browser_resource_limit',
+})
+
+
+def baseline_empty_queue(queue, path, hours, *, group):
+    """Select zero-result sites from a read-only prior validation journal."""
+    statuses = ACCESS_STATUSES if group == 'index' else RETEST_STATUSES
+    with sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True) as db:
+        rows = db.execute('SELECT publisher,status FROM validations WHERE hours=? AND confirmed=0', (hours,))
+        selected = {publisher for publisher, status in rows if status in statuses}
+    return [url for url in queue if catalog_key(url) in selected]
+
+
 def compare_journal(db, baseline_path, queue, hours):
     """Compare aggregate observations for matched publishers, not URL recall."""
     keys = {catalog_key(url) for url in queue}
@@ -230,6 +250,7 @@ def main(argv=None):
     p.add_argument('--journal', type=Path, default=Path('data/publisher-validation.sqlite3'))
     p.add_argument('--site', action='append', default=[], help='Select an exact catalog publisher by domain or origin; repeat for multiple sites')
     p.add_argument('--baseline-journal', type=Path, help='Read-only prior validation journal for matched-site aggregate comparison')
+    p.add_argument('--baseline-empty', action='store_true', help='Select previously zero-result sites with recoverable non-access statuses; requires --baseline-journal')
     p.add_argument('--hours', type=int, default=24)
     p.add_argument('--workers', type=int, default=3)
     p.add_argument('--limit', type=int, help='Number of previously unattempted publishers to scan')
@@ -249,6 +270,8 @@ def main(argv=None):
     if not (1 <= args.hours <= 720 and 1 <= args.workers <= 8 and
             (args.limit is None or args.limit > 0) and min(args.max_requests,args.max_bytes,args.max_source_documents,args.max_seconds) > 0):
         p.error('Invalid validation limits')
+    if args.baseline_empty and not args.baseline_journal:
+        p.error('--baseline-empty requires --baseline-journal')
     if args.retry_status and not args.retry_empty:
         p.error('--retry-status requires --retry-empty')
     if not args.summary_only and not args.confirm_authorized:
@@ -261,6 +284,8 @@ def main(argv=None):
             # Validate before performing any network work.
             with sqlite3.connect(args.baseline_journal.resolve().as_uri() + '?mode=ro', uri=True) as baseline:
                 baseline.execute('SELECT publisher, hours, checked_at, status, confirmed, unknown_date, duration_ms, http_requests, downloaded_bytes, brain_saved FROM validations LIMIT 1')
+        if args.baseline_empty:
+            queue = baseline_empty_queue(queue, args.baseline_journal, args.hours, group='direct')
         db = connect(args.journal)
     except (OSError, ValueError, sqlite3.Error) as exc:
         p.error(str(exc))
