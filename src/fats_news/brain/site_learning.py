@@ -248,10 +248,19 @@ def static_primary(profile):
     return bool(profile.primary_sources) and all(stable_root(s.url) for s in planned_sources(profile))
 
 
+def archive_family(url):
+    part=archive_partition(url)
+    if part:
+        return ("dated",part[0])
+    sample=sitemap_sample_family(url)
+    if sample and sample[-1]=="numbered":
+        return ("numbered",sample)
+    return None
+
+
 def archive_parent(profile,source):
-    """Only an observed dated news-sitemap child of a stable index."""
-    part=archive_partition(source.url)
-    if not part or source.kind!=SourceKind.NEWS_SITEMAP or source.relation!="sitemap_child":
+    """Only an observed news-sitemap child of a stable index."""
+    if not archive_family(source.url) or source.kind!=SourceKind.NEWS_SITEMAP or source.relation!="sitemap_child":
         return None
     parent=next((p for p in profile.inventory_sources if p.url==source.parent_url
                  and p.kind==SourceKind.SITEMAP_INDEX and stable_root(p.url)),None)
@@ -293,11 +302,13 @@ async def resolve_archives(profile,client,policy,hours,now):
             if not fetched.observation.success or fetched.document is None or fetched.document.kind!=SourceKind.SITEMAP_INDEX:
                 raise ValueError("Archive index failed: "+str(fetched.observation.error))
             indexes[parent.url]=fetched.document
-        family=archive_partition(source.url)[0]
+        family=archive_family(source.url)
         members=[]
         for url in indexes[parent.url].links:
             part=archive_partition(url)
-            if part and part[0]==family and part[1]<=now and part[2]>cutoff:
+            # Small numbered families are read in full, not sampled based
+            # on an assumed ordering or on sitemap lastmod.
+            if archive_family(url)==family and (family[0]=="numbered" or (part and part[1]<=now and part[2]>cutoff)):
                 if not policy.source_permits(url):
                     raise ValueError("Current archive partition not permitted")
                 members.append(url)
@@ -983,6 +994,34 @@ async def refresh_site(target,windows=(1,24,72),*,path=None,now=None,transport=N
     evidence["windows"].sort(key=lambda row:row["hours"])
     evidence["http_requests"]=sum(row.get("http_requests",0) for row in evidence["windows"])
     return evidence
+
+
+def lookup_legacy_replay(target,hours,study,*,brain_path=None):
+    """Use existing ordinary Brain evidence only, never launch a new crawler.
+
+    Do not fall back after a recent access/resource/configuration stop.
+    A legacy replay remains explicitly provisional and never activates
+    SITE-LEARN or passes the independent release gate.
+    """
+    if not study or study.get("restricted"):
+        return None
+    terminal={"previous_stage_stopped","learned_access_restricted","learned_resource_limit",
+              "learned_source_policy_changed","learned_configuration_changed","optimization_stopped"}
+    if any(w.get("status") in terminal for w in study.get("windows",())):
+        return None
+    path=Path(brain_path or os.getenv("FAST_NEWS_BRAIN_DB") or DEFAULT_DB_PATH).expanduser().resolve()
+    if not path.is_file():
+        return None
+    from fats_news.brain.store import BrainStore
+    try:
+        profile=BrainStore(path).load(target)
+    except (OSError,ValueError,RuntimeError,sqlite3.Error):
+        return None
+    if (profile is None or not profile.learned_window_hours or profile.learned_window_hours<hours
+            or not canonical_redirect_allowed(target_origin(target),profile.site_url)
+            or not replayable_profile(profile)):
+        return None
+    return profile,{"status":"legacy_brain_partial","coverage":"unverified"}
 
 
 def unavailable_result(target,hours,study,now=None):

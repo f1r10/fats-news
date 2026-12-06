@@ -372,7 +372,7 @@ def main():
     partial_mode=False
     if not any((args.direct_only,args.feeds_only,args.index_only,args.index_fallback,args.cold,args.audit,args.open_on_failure,
                 automatic_feeds,json_lists)):
-        from fats_news.brain.site_learning import lookup_plan, lookup_partial_plan, replay, mark_partial, unavailable_result, learning_path
+        from fats_news.brain.site_learning import lookup_plan, lookup_partial_plan, replay, mark_partial, unavailable_result, learning_path, lookup_legacy_replay
         from fats_news.discovery.metadata_cache import metadata_path
         import sqlite3
         try:
@@ -380,6 +380,9 @@ def main():
             if not learned and study:
                 learned=lookup_partial_plan(args.url,args.hours)
                 partial_mode=learned is not None
+                if not learned:
+                    learned=lookup_legacy_replay(args.url,args.hours,study)
+                    partial_mode=learned is not None
         except (ValueError,OSError,RuntimeError,sqlite3.Error) as exc:
             parser.error(str(exc))
     if learned:

@@ -630,3 +630,48 @@ def test_cloudflare_utility_url_is_not_article_candidate():
     from fats_news.discovery.article_candidates import is_candidate
     assert not is_candidate(ROOT+"cdn-cgi/l/email-protection",ROOT)
     assert is_candidate(ROOT+"news/real",ROOT)
+
+
+@pytest.mark.asyncio
+async def test_numbered_news_family_reads_every_current_sibling():
+    from fats_news.brain.site_learning import replay
+    from fats_news.brain.models import SiteProfile,SourcePlan,PlanRole
+    from fats_news.core.models import SourceKind
+    from datetime import timedelta
+    index=ROOT+"news-index.xml"
+    old=ROOT+"news-sitemap-9.xml"
+    first=ROOT+"news-sitemap-1.xml"
+    second=ROOT+"news-sitemap-2.xml"
+    calls=[]
+    def handler(req):
+        url=str(req.url)
+        calls.append(url)
+        if url==ROOT+"robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if url==index:
+            return httpx.Response(200,text="<sitemapindex>"+"".join(f"<sitemap><loc>{u}</loc></sitemap>" for u in (first,second))+"</sitemapindex>")
+        assert url in (first,second)
+        stamp=NOW-timedelta(minutes=30) if url==first else NOW-timedelta(hours=30)
+        return httpx.Response(200,text=f'<urlset xmlns:news="http://www.google.com/schemas/sitemap-news/0.9"><url><loc>{ROOT}news/{1 if url==first else 2}</loc><news:news><news:publication_date>{stamp.isoformat()}</news:publication_date></news:news></url></urlset>')
+    profile=SiteProfile(ROOT,learned_window_hours=24,sources=(
+        SourcePlan(old,SourceKind.NEWS_SITEMAP,"news_xml",parent_url=index,relation="sitemap_child"),
+        SourcePlan(index,SourceKind.SITEMAP_INDEX,"sitemap_index",role=PlanRole.INVENTORY)))
+    result,_,reason,horizon=await replay(profile,24,NOW,transport=httpx.MockTransport(handler))
+    assert reason is None and horizon,result.report.errors
+    assert len(result.report.confirmed)==1
+    assert set(calls)=={ROOT+"robots.txt",index,first,second}
+
+
+def test_legacy_brain_replay_is_bounded_and_disabled_after_restriction(tmp_path):
+    from fats_news.brain.site_learning import lookup_legacy_replay
+    from fats_news.brain.store import BrainStore
+    from fats_news.brain.models import SiteProfile,SourcePlan
+    from fats_news.core.models import SourceKind
+    db=tmp_path/"brain.sqlite3"
+    assert lookup_legacy_replay(ROOT,24,{"restricted":False},brain_path=db) is None
+    assert not db.exists()
+    BrainStore(db).save(SiteProfile(ROOT,learned_window_hours=24,sources=(SourcePlan(FEED,SourceKind.RSS,"rss"),)))
+    assert lookup_legacy_replay(ROOT,24,{"restricted":False},brain_path=db)[1]["status"]=="legacy_brain_partial"
+    assert lookup_legacy_replay(ROOT,72,{"restricted":False},brain_path=db) is None
+    assert lookup_legacy_replay(ROOT,24,{"restricted":True},brain_path=db) is None
+    assert lookup_legacy_replay(ROOT,24,{"windows":[{"status":"learned_resource_limit"}]},brain_path=db) is None
