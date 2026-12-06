@@ -189,3 +189,42 @@ async def test_failed_primary_switches_to_observed_alternate(tmp_path,monkeypatc
     assert calls.count(FEED)==1 and calls.count(backup)==1
     plan,_=lookup_plan(ROOT,24,db)
     assert [s.url for s in plan[0].primary_sources]==[backup]
+
+
+@pytest.mark.asyncio
+async def test_refresh_reuses_healthy_nonpaginated_feed_without_discovery(tmp_path,monkeypatch):
+    from fats_news.brain.site_learning import refresh_site
+    monkeypatch.setenv("FAST_NEWS_PUBLISHER_CATALOG",str(tmp_path/"missing.json"))
+    calls=[]
+    def handler(req):
+        calls.append(str(req.url))
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if req.url.path=="/":
+            return httpx.Response(200,text='<html><head><link rel="alternate" type="application/rss+xml" href="/rss.xml"></head></html>')
+        if str(req.url)==FEED:
+            return httpx.Response(200,text=feed())
+        return httpx.Response(404)
+    db=tmp_path/"study.sqlite3"
+    transport=httpx.MockTransport(handler)
+    trained=await train_site(ROOT,(1,24,72),path=db,now=NOW,accept_provisional=True,transport=transport)
+    assert all(w["activated"] for w in trained["windows"])
+    calls.clear()
+    result=await refresh_site(ROOT,(1,24,72),path=db,now=NOW,transport=transport)
+    assert calls==[ROOT+"robots.txt",FEED]
+    assert [w["confirmed"] for w in result["windows"]]==[1,2,3]
+    assert all(w["healthy"] for w in result["windows"])
+    assert result["http_requests"]==2
+    _,stored=lookup_plan(ROOT,24,db)
+    assert stored==trained
+
+
+@pytest.mark.asyncio
+async def test_refresh_missing_plan_issues_no_requests(tmp_path):
+    from fats_news.brain.site_learning import refresh_site
+    def handler(req):
+        raise AssertionError("Refresh must not discover unknown publishers")
+    result=await refresh_site(ROOT,(1,24,72),path=tmp_path/"absent.sqlite3",now=NOW,
+                              transport=httpx.MockTransport(handler))
+    assert result["http_requests"]==0
+    assert all(w["status"]=="site_learning_required" for w in result["windows"])

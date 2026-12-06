@@ -545,6 +545,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
                 for code in sorted({o.http_status for o in reference.observations if not o.success and o.http_status is not None})}}
     active=[]
     stop=restricted
+    rejected=set()
     for hours in windows:
         proof={"hours":hours,"activated":False}
         evidence["windows"].append(proof)
@@ -559,11 +560,11 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
         # At most two independent replays per window. Avoid repeating a
         # failed request after access restrictions or hard resource limits.
         proposals=[profile]+alternatives
-        rejected=set()
         for candidate_profile in proposals:
             if len(attempts)>=2:
                 break
             if rejected.intersection(s.url for s in planned_sources(candidate_profile)):
+                proof.setdefault("status","previously_failed_source")
                 continue
             if not candidate_profile.primary_sources:
                 proof["status"]="no_verified_recent_source"
@@ -615,6 +616,73 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
     return evidence
 
 
+async def refresh_site(target,windows=(1,24,72),*,path=None,now=None,transport=None,limits=None):
+    """Check saved plans without changing their training evidence or crawling.
+
+    A health check is not a new independent reference audit. A zero-result
+    quiet interval is distinct from a missing or degraded strategy.
+    """
+    target=target_origin(target)
+    now=clock(now)
+    windows=tuple(sorted(set(windows)))
+    if not windows or len(windows)>6 or any(type(h)!=int or not 1<=h<=720 for h in windows):
+        raise ValueError("Choose 1–6 learning windows of 1–720 hours")
+    path=Path(path or learning_path())
+    pacing=PacingState()
+    evidence={"origin":target,"checked_at":now.isoformat(),"mode":"refresh",
+              "coverage":"unverified","windows":[]}
+    stop=False
+    # Refresh the widest saved plan first. An equivalent root cohort can
+    # reuse that live result for narrower windows only when all roots are
+    # non-paginated structured sources and the live replay was healthy.
+    # Pagination and HTML candidates always require their own replay.
+    snapshots={}
+    for hours in reversed(windows):
+        row={"hours":hours,"healthy":False}
+        evidence["windows"].append(row)
+        if stop:
+            row["status"]="previous_stage_stopped"
+            continue
+        learned,_=lookup_plan(target,hours,path)
+        if not learned:
+            row["status"]="site_learning_required"
+            continue
+        profile,proof=learned
+        if not static_primary(profile):
+            row["status"]="dynamic_archive_requires_adapter"
+            continue
+        key=(profile.site_url,profile.publication_timezone,profile.publication_calendar,
+             profile.authorized_source_roots,replay_key(profile))
+        cached=snapshots.get(key)
+        if cached is not None:
+            wide,discovery=cached
+            validation=validate_execution(profile,discovery,checked_at=now,hours=hours)
+            horizon=live_horizon_supports(profile,discovery,checked_at=now,hours=hours)
+            recent=confirmed_map(discovery,hours,now)
+            if not [r for r in validation.reasons if r!="empty_recent_result"]:
+                row.update(status="learned_results" if recent else "learned_no_recent_observed",
+                    healthy=horizon,confirmed=len(recent),live_horizon_support=horizon,
+                    reused_from_hours=wide,http_requests=0,trained_window=profile.learned_window_hours)
+                continue
+        result,discovery,reason,horizon=await replay(profile,hours,now,requested=target,
+                                                    limits=limits,transport=transport,pacing=pacing)
+        row.update(status=result.report.status,healthy=reason is None and horizon,
+            confirmed=len(result.report.confirmed),live_horizon_support=horizon,
+            http_requests=result.report.metrics.http_requests,duration_ms=round(result.report.metrics.duration_ms,2),
+            trained_window=profile.learned_window_hours,
+            validation_reasons=list(result.validation.reasons if result.validation else ()),
+            warnings=result.report.errors[:12])
+        if reason in ("learned_access_restricted","learned_source_policy_changed","learned_configuration_changed","learned_resource_limit"):
+            stop=True
+        if (reason is None and horizon and not discovery.edges
+                and all(s.kind in STRUCTURED and s.pagination_mode is None for s in planned_sources(profile))
+                and all(o.kind in STRUCTURED and o.articles_found==o.dated_articles for o in discovery.observations)):
+            snapshots[key]=(hours,discovery)
+    evidence["windows"].sort(key=lambda row:row["hours"])
+    evidence["http_requests"]=sum(row.get("http_requests",0) for row in evidence["windows"])
+    return evidence
+
+
 def unavailable_result(target,hours,study,now=None):
     report=DiscoveryReport(target_origin(target),clock(now),hours,mode=ScanMode.RECOVERY,
         status="site_learning_required",incomplete=True,
@@ -629,7 +697,9 @@ def main(argv=None):
     p.add_argument("--windows",default="1,24,72")
     p.add_argument("--confirm-authorized",action="store_true")
     p.add_argument("--accept-provisional",action="store_true",help="Activate a matching bounded replay even if reference coverage is incomplete")
-    p.add_argument("--show",action="store_true",help="Read latest learning evidence without network access")
+    modes=p.add_mutually_exclusive_group()
+    modes.add_argument("--show",action="store_true",help="Read latest learning evidence without network access")
+    modes.add_argument("--refresh",action="store_true",help="Check existing learned plans without broad discovery")
     args=p.parse_args(argv)
     try:
         if args.show:
@@ -639,6 +709,10 @@ def main(argv=None):
         if not args.confirm_authorized:
             p.error("Confirm authorized publisher access before learning")
         windows=tuple(int(x) for x in args.windows.split(","))
+        if args.refresh:
+            evidence=asyncio.run(refresh_site(args.site,windows))
+            print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
+            return 0 if all(w["healthy"] for w in evidence["windows"]) else 2
         evidence=asyncio.run(train_site(args.site,windows,accept_provisional=args.accept_provisional))
         print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
         return 0 if any(w["activated"] for w in evidence["windows"]) else 2
