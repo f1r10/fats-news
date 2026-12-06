@@ -290,11 +290,20 @@ class NewsEngine:
             # Invalid optional catalog data must not prevent ordinary discovery.
             hints = []
             homepage.errors.append(f"Publisher catalog: {exc}")
+        try:
+            catalog_listings = catalog_sources(homepage.policy, listing=True)
+        except (ValueError, OSError) as exc:
+            catalog_listings = []
+            homepage.errors.append(f"Publisher catalog listing hints: {exc}")
+        # A known listing must not wait until a large sitemap inventory has
+        # exhausted the shared budget. Explicit reference/audit runs retain
+        # their previous broad-discovery ordering.
+        early_listings = catalog_listings if prefer_wordpress else []
 
         result = await discover_sources(
             client,
 
-            list(dict.fromkeys(list(homepage.policy.authorized_source_roots) + hints + homepage.candidate_urls)),
+            list(dict.fromkeys(list(homepage.policy.authorized_source_roots) + hints + early_listings + homepage.candidate_urls)),
 
             homepage.policy,
 
@@ -304,6 +313,10 @@ class NewsEngine:
 
             max_sources=self.max_sources,
             prefer_wordpress=prefer_wordpress,
+            html_listing_urls=set(early_listings),
+            early_listing_urls=set(early_listings),
+            preferred_root_urls=set(hints),
+            reserve_recovery=prefer_wordpress,
         )
 
         result.errors = list(
@@ -508,11 +521,16 @@ class NewsEngine:
                     item.url
                     for item in result.observations
                     if item.success
-                    and item.kind == SourceKind.URL_SITEMAP
+                    and (item.kind == SourceKind.URL_SITEMAP
+                         or (item.kind == SourceKind.NEWS_SITEMAP
+                             and item.articles_found > item.dated_articles))
                     and item.items_found > 0
+                    and homepage.policy.in_scope(item.url)
                 ),
-                key=lambda url: source_priority(
-                    url, checked_at, hours
+                key=lambda url: (
+                    any(obs.url == url and obs.kind == SourceKind.NEWS_SITEMAP
+                        for obs in result.observations),
+                    source_priority(url, checked_at, hours),
                 ),
                 reverse=True,
             )
@@ -526,9 +544,11 @@ class NewsEngine:
                 boundary = checked_at - timedelta(hours=hours, days=2)
                 ordinary = [u for u in ordinary if (part := archive_partition(u)) is None or part[2] > boundary]
 
+            early_attempted = set(early_listings).intersection(result.executed_urls)
             listing_urls = list(dict.fromkeys(
                 (
-                    homepage.listing_urls[:1]
+                    catalog_listings
+                    + homepage.listing_urls[:1]
                     + [homepage.policy.root_url]
                     + ordinary[:(
                         1 if homepage.listing_urls else 2
@@ -538,7 +558,7 @@ class NewsEngine:
 
             listing_urls = [
                 url for url in listing_urls
-                if homepage.policy.permits(url)
+                if homepage.policy.permits(url) and url not in early_attempted
             ]
 
             if listing_urls:
@@ -1181,7 +1201,8 @@ class NewsEngine:
             report.incomplete = True
         elif policy.federation_failed:
             report.status = "authorized_source_unavailable"
-        elif not policy.allowed:
+        elif not policy.allowed or (not report.confirmed and not discovery.observations
+                and "homepage blocked by robots.txt" in error_text):
             report.status = "robots_unavailable_or_restricted"
         elif "dns" in error_text or "connecterror" in error_text:
             report.status = "dns_or_connection_failure"

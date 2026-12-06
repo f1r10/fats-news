@@ -412,3 +412,34 @@ async def test_robots_policy_is_respected():
         assert client.metrics.http_requests == 1
 
     assert len(result.articles) == 1
+
+
+@pytest.mark.asyncio
+async def test_site_learning_reuses_live_feed_dates_without_refetching_article():
+    from fats_news.discovery.sources import discover_sources
+    from fats_news.core.models import SourceKind
+    feed_url=ROOT+"rss.xml"
+    novel=ROOT+"news/2"
+    calls=[]
+    async def handler(request):
+        url=str(request.url)
+        calls.append(url)
+        if url==feed_url:
+            return httpx.Response(200,text='<rss><channel><item><title>One</title><link>'+URL+'</link><pubDate>Fri, 04 Dec 2026 12:00:00 GMT</pubDate></item></channel></rss>')
+        if url==ROOT:
+            return httpx.Response(200,text='<html><body><a href="/news/1">One</a><a href="/news/2">Two</a></body></html>')
+        assert url==novel, "Known URL should not be requested: "+url
+        return httpx.Response(200,content=page(news_node(url=novel)))
+    policy=AccessPolicy(root_url=ROOT,allowed=True)
+    async with HTTPClient(transport=httpx.MockTransport(handler)) as client:
+        result=await discover_sources(client,[feed_url,ROOT],policy,
+            now=datetime(2026,12,4,13,tzinfo=timezone.utc),
+            hours=24,follow_indexes=False,html_listing_urls={ROOT},
+            reuse_known_dates=True)
+    assert set(calls)=={feed_url,ROOT,novel}
+    assert len(calls)==3
+    by_url={a.url:a for a in result.source_articles[ROOT]}
+    assert by_url[URL].published_at==DATE
+    assert by_url[URL].metadata.get("source_document")==feed_url
+    assert by_url[novel].published_at==DATE
+    assert any(o.kind==SourceKind.RSS for o in result.observations)

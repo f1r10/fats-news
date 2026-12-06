@@ -18,7 +18,7 @@ from zipfile import ZipFile
 
 from fats_news.discovery.canonical import canonical_root, canonical_redirect_allowed
 from fats_news.discovery.publisher_catalog import (
-    MAX_CATALOG_BYTES, MAX_HINTS, MAX_SITES, public_url, catalog_key,
+    MAX_CATALOG_BYTES, MAX_HINTS, MAX_LISTING_HINTS, MAX_SITES, public_url, catalog_key,
 )
 
 # Pinned public source snapshots, verified via GitHub blob identifiers.
@@ -32,6 +32,21 @@ INPUTS = {
         'https://raw.githubusercontent.com/yang3kc/list_of_news_domains/'
         '7c88993aa83687ca36885529d10c62ac30a00021/data/output/news_domains.csv',
         'a9d078f8967511880d9f4f91daf1928255e70a29',
+    ),
+}
+# Reviewed public publisher listings, not authorization or coverage proof.
+# Source: publisher pages examined on 2026-12-06. Only apply when importing
+# the corresponding authoritative profile. Preserve exact origins.
+REVIEWED_LISTINGS = {
+    'https://www.masrawy.com/': (
+        'https://www.masrawy.com/Today',
+        'https://www.masrawy.com/channel/news',
+    ),
+    'https://al-sharq.com/': (
+        'https://al-sharq.com/category/latestNews/1',
+    ),
+    'https://alanbatnews.net/': (
+        'https://alanbatnews.net/',
     ),
 }
 MAX_INPUT_BYTES = 16 * 1024 * 1024
@@ -108,7 +123,7 @@ class CatalogBuilder:
         self.skipped = 0
         self.input_notes = []
 
-    def add(self, url, endpoints=(), provenance='operator'):
+    def add(self, url, endpoints=(), provenance='operator', *, listings=()):
         try:
             origin = canonical_root(public_url(url))
             key = catalog_key(origin)
@@ -124,9 +139,11 @@ class CatalogBuilder:
         entry = self.entries.setdefault(origin, {'sources': [], 'provenance': []})
         if provenance not in entry['provenance']:
             entry['provenance'].append(provenance)
-        for value in endpoints:
+        candidates = [(value, 'sources', MAX_HINTS) for value in endpoints]
+        candidates.extend((value, 'listing_sources', MAX_LISTING_HINTS) for value in listings)
+        for value, field, limit in candidates:
             try:
-                endpoint = public_url(value, endpoint=True)
+                endpoint = public_url(value, endpoint=field == 'sources')
                 endpoint_root = canonical_root(endpoint)
                 # Restrict automatic hints to same origin or the narrow
                 # www/apex, HTTP-to-HTTPS canonical family. Each endpoint
@@ -137,8 +154,9 @@ class CatalogBuilder:
                 selected = self.entries.setdefault(endpoint_root, {'sources': [], 'provenance': []})
                 if provenance not in selected['provenance']:
                     selected['provenance'].append(provenance)
-                if endpoint not in selected['sources'] and len(selected['sources']) < MAX_HINTS:
-                    selected['sources'].append(endpoint)
+                values = selected.setdefault(field, [])
+                if endpoint not in values and len(values) < limit:
+                    values.append(endpoint)
             except (ValueError, UnicodeError):
                 self.skipped += 1
 
@@ -189,11 +207,22 @@ class CatalogBuilder:
             names = archive.namelist()
             if len(names) > 20000 or len(names) != len(set(names)):
                 raise ValueError('Too many or duplicate archive entries')
-            profiles = []
+            # Read the authoritative profile directory only. Development
+            # scratch trees (e.g. .claude/work/.../profiles) may contain
+            # stale strategies that the final overrides deliberately removed.
+            groups = {}
             for name in names:
                 parts = PurePosixPath(name).parts
-                if len(parts) >= 2 and parts[-2] == 'profiles' and parts[-1].endswith('.json'):
-                    profiles.append(name)
+                if (len(parts) in (2, 3) and parts[-2] == 'profiles'
+                        and parts[-1].endswith('.json')
+                        and all(p not in ('..', '/') and not p.startswith('.') for p in parts)):
+                    groups.setdefault(str(PurePosixPath(name).parent), []).append(name)
+            if 'profiles' in groups:
+                profiles = groups['profiles']
+            elif len(groups) == 1:
+                profiles = next(iter(groups.values()))
+            else:
+                raise ValueError('Expected one authoritative profiles directory in the archive')
             def read_json(name):
                 info = archive.getinfo(name)
                 if info.file_size > 2 * 1024 * 1024:
@@ -211,9 +240,58 @@ class CatalogBuilder:
                         if isinstance(override, dict) and isinstance(override.get('strategies'), dict) and 'new' in override['strategies']:
                             strategies = override['strategies']
                     new = strategies.get('new', []) if isinstance(strategies, dict) else []
+                    if not isinstance(new, list):
+                        self.skipped += 1
+                        continue
                     sources = [s.get('url') for s in new if isinstance(s, dict) and s.get('type') in
                                ('feed', 'news_sitemap', 'json_list', 'sitemap_poll')]
-                    self.add(profile.get('base_url'), sources, 'local-news-gatherer-profile')
+                    listings = []
+                    for strategy in new:
+                        if not isinstance(strategy, dict) or strategy.get('type') != 'listing_poll':
+                            continue
+                        urls = strategy.get('urls', [])
+                        if isinstance(urls, list):
+                            for url in urls:
+                                try:
+                                    listings.append(public_url(url))
+                                except (ValueError, UnicodeError):
+                                    # One malformed listing must not discard the whole profile.
+                                    self.skipped += 1
+                    # Preserve general news indexes and the homepage ahead
+                    # of narrower sections when a profile exceeds the cap.
+                    scope = urlsplit(profile.get('base_url') or '').path.strip('/').lower()
+                    def listing_rank(url):
+                        parsed = urlsplit(url)
+                        path = parsed.path.strip('/').lower()
+                        parts = path.split('/') if path else []
+                        general = {'news', 'latest', 'latest-news', 'short_news',
+                                   'all-news', 'butun-xeberler', 'son-xeberler'}
+                        ancillary = {'privacy-policy', 'follow-us', 'live-tv', 'weather',
+                                     'contact', 'contact-us', 'about-us', 'tag', 'tags',
+                                     'currency', 'prayer-times', 'privacy', 'calculator'}
+                        # Prefer scoped news indexes (e.g. /az/latest-news)
+                        # to navigation, weather and video directories.
+                        same_scope = bool(scope and (path == scope or path.startswith(scope + '/')))
+                        language_prefix = len(parts) == 2 and parts[0].isascii() and parts[0].isalpha() and 2 <= len(parts[0]) <= 3
+                        if parts and parts[-1] in general and (len(parts) == 1 or same_scope or language_prefix):
+                            priority = 0
+                        elif not parsed.query and (not path or path == scope):
+                            priority = 1
+                        elif any(part in ancillary for part in parts):
+                            priority = 3
+                        else:
+                            priority = 2
+                        return priority, not same_scope
+                    listings.sort(key=listing_rank)
+                    try:
+                        reviewed = REVIEWED_LISTINGS.get(canonical_root(public_url(profile.get('base_url'))), ())
+                    except (ValueError, UnicodeError):
+                        reviewed = ()
+                    if reviewed:
+                        self.add(profile.get('base_url'), provenance='reviewed-public-listing',
+                                 listings=reviewed)
+                    self.add(profile.get('base_url'), sources, 'local-news-gatherer-profile',
+                             listings=listings)
                 except (ValueError, KeyError, TypeError, UnicodeError):
                     self.skipped += 1
         self.input_notes.append({'source': 'local-news-gatherer-profile', 'profile_count': len(profiles),
@@ -228,7 +306,7 @@ class CatalogBuilder:
         for origin, entry in self.entries.items():
             key = catalog_key(origin)
             old = self.queue.get(key)
-            if old and entry['sources'] and not self.entries[old]['sources'] and canonical_redirect_allowed(old, origin):
+            if old and (entry['sources'] or entry.get('listing_sources')) and not (self.entries[old]['sources'] or self.entries[old].get('listing_sources')) and canonical_redirect_allowed(old, origin):
                 self.queue[key] = origin
         queue = list(self.queue.values())[:count]
         if len(queue) != count:
@@ -248,7 +326,10 @@ def main(argv=None):
     parser.add_argument('--rss-directory', type=Path)
     parser.add_argument('--domains-csv', type=Path)
     parser.add_argument('--archive', type=Path, help='Local News Gatherer source ZIP (optional)')
-    parser.add_argument('--count', type=int, default=1000)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--count', type=int, default=1000)
+    selection.add_argument('--all', action='store_true', help='Use every distinct candidate in the supplied datasets (up to 10000)')
+    parser.add_argument('--no-priority', action='store_true', help='Do not add the built-in priority publishers')
     parser.add_argument('--output', type=Path, default=Path('data/publisher-catalog.json'))
     args = parser.parse_args(argv)
     try:
@@ -257,15 +338,16 @@ def main(argv=None):
             args.rss_directory = args.rss_directory or directory
             args.domains_csv = args.domains_csv or domains
         builder = CatalogBuilder()
-        for root in PRIORITY:
-            builder.add(root, provenance='priority-publisher')
+        if not args.no_priority:
+            for root in PRIORITY:
+                builder.add(root, provenance='priority-publisher')
         if args.archive:
             builder.news_gatherer(args.archive)
         if args.rss_directory:
             builder.rss_directory(args.rss_directory)
         if args.domains_csv:
             builder.domains_csv(args.domains_csv)
-        payload = builder.build(args.count)
+        payload = builder.build(min(len(builder.queue), MAX_SITES) if args.all else args.count)
         atomic_json(args.output, payload)
     except (ValueError, OSError, TypeError) as exc:
         parser.error(str(exc))
@@ -273,6 +355,7 @@ def main(argv=None):
         'exact_origins': len(payload['sites']),
         'publishers_with_source_hints': len({catalog_key(k) for k,v in payload['sites'].items() if v['sources']}),
         'source_hints': sum(len(v['sources']) for v in payload['sites'].values()),
+        'listing_hints': sum(len(v.get('listing_sources', [])) for v in payload['sites'].values()),
         'live_verified_publishers': 0, 'coverage': 'unverified', 'output': str(args.output)}, indent=2))
 
 

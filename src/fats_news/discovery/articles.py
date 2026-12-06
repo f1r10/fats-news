@@ -47,7 +47,7 @@ class ArticleRequestBudget:
     verified: dict[str, Article] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
-    async def reserve_ranked(self, urls, profile, lastmods, limit):
+    async def reserve_ranked(self, urls, profile, lastmods, limit, *, checked_at=None, hours=24):
         # Rank against the actual remaining budget, after removing reserved
         # URLs. Ranking against len(all_urls) silently disabled exploration.
         from fats_news.discovery.article_candidates import normalize_candidate
@@ -57,7 +57,7 @@ class ArticleRequestBudget:
                 return []
             candidates = rank_candidates(
                 (url for url in urls if normalize_candidate(url, profile.site_url) not in self.seen),
-                profile, lastmods=lastmods, limit=available)
+                profile, lastmods=lastmods, limit=available, checked_at=checked_at, hours=hours)
             self.seen.update(candidates)
             self.remaining -= len(candidates)
             return candidates
@@ -87,6 +87,8 @@ async def extract_articles(
     workers: int = 6,
     request_budget: ArticleRequestBudget | None = None,
     selected_order: bool = False,
+    checked_at=None,
+    hours=24,
 ) -> ArticleExtractionResult:
     """
     Verify a bounded number of article candidates.
@@ -115,9 +117,9 @@ async def extract_articles(
     if request_budget is not None and selected_order:
         candidates = await request_budget.reserve(allowed, max_candidates)
     elif request_budget is not None:
-        candidates = await request_budget.reserve_ranked(allowed, profile, lastmods, max_candidates)
+        candidates = await request_budget.reserve_ranked(allowed, profile, lastmods, max_candidates, checked_at=checked_at, hours=hours)
     else:
-        candidates = rank_candidates(allowed, profile, lastmods=lastmods, limit=max_candidates)
+        candidates = rank_candidates(allowed, profile, lastmods=lastmods, limit=max_candidates, checked_at=checked_at, hours=hours)
 
     result = ArticleExtractionResult()
 
@@ -171,6 +173,9 @@ async def extract_articles(
                     return None
 
                 article.metadata.setdefault("source_document", response.url)
+                cache=getattr(client,"metadata_cache",None)
+                if cache is not None:
+                    cache.record(url,response,article,policy)
                 if request_budget is not None and article.url == url == response.url:
                     request_budget.verified[url] = article
                 return article
@@ -198,7 +203,7 @@ async def extract_articles(
     return result
 
 
-async def resolve_publication_conflicts(client, policy, profile, articles, *, checked_at, hours):
+async def resolve_publication_conflicts(client, policy, profile, articles, *, checked_at, hours, extra_budget=0, max_checks=10):
     """Bounded same-URL corroboration; never pick a date merely by recency.
 
     A current article page with a single explicit structured publication
@@ -208,7 +213,7 @@ async def resolve_publication_conflicts(client, policy, profile, articles, *, ch
     """
     from dataclasses import replace
     from datetime import timedelta
-    from fats_news.parsers.dates import parse_publication_date
+    from fats_news.parsers.dates import parse_publication_date, second_precision_consensus
     from fats_news.parsers.merge import merge_articles
 
     cutoff = checked_at - timedelta(hours=hours)
@@ -227,12 +232,22 @@ async def resolve_publication_conflicts(client, policy, profile, articles, *, ch
         client.article_request_budget = ArticleRequestBudget(int(os.getenv('FAST_NEWS_MAX_ARTICLE_REQUESTS', '40')))
     request_budget = client.article_request_budget
     checked = {a.url: request_budget.verified[a.url] for a in conflicts if a.url in request_budget.verified}
-    budget = min(10, request_budget.remaining)
-    pending = [a.url for a in conflicts if a.url not in checked and a.url not in request_budget.seen]
+    # SITE-LEARN may reserve a separate, bounded final verification budget.
+    # Do not retry any URL already attempted during listing extraction.
+    # Global HTTP/byte/time and policy limits remain on the same client.
+    if extra_budget:
+        verification_budget=ArticleRequestBudget(
+            min(max_checks,request_budget.remaining+extra_budget),
+            seen=set(request_budget.seen),verified=dict(request_budget.verified))
+    else:
+        verification_budget=request_budget
+    budget=min(max_checks,verification_budget.remaining)
+    pending = [a.url for a in conflicts if a.url not in checked and a.url not in verification_budget.seen]
     errors = []
     if budget > 0 and pending:
         extracted = await extract_articles(client, policy, profile, pending,
-                                           max_candidates=budget, request_budget=request_budget)
+                                           max_candidates=budget, request_budget=verification_budget,
+                                           selected_order=bool(extra_budget))
         checked.update({a.url: a for a in extracted.articles if a.url in extracted.attempted_urls
                         and a.metadata.get('source_document') == a.url})
         errors = extracted.errors
@@ -247,17 +262,20 @@ async def resolve_publication_conflicts(client, policy, profile, articles, *, ch
         date = parse_publication_date(verified.published_at)
         evidence = verified.metadata.get('publication_evidence', ())
         explicit = any(e.get('field') in strong and parse_publication_date(e.get('value')) == date for e in evidence)
-        if date is not None and date in candidates(article) and explicit and not verified.metadata.get('publication_conflict'):
+        same_second=bool(date is not None and any(second_precision_consensus({date,stamp}) is not None
+                            for stamp in candidates(article)))
+        if date is not None and same_second and explicit and not verified.metadata.get('publication_conflict'):
             metadata = dict(combined.metadata)
             metadata.pop('publication_conflict', None)
             metadata['publication_conflict_resolved'] = True
-            metadata['publication_resolution'] = {'source_document': verified.url, 'value': date.isoformat(), 'method': 'explicit_article_corroboration'}
+            metadata['publication_resolution'] = {'source_document': verified.url, 'value': date.isoformat(), 'method': 'explicit_article_corroboration' if date in candidates(article)
+                else 'explicit_article_precision_corroboration'}
             combined = replace(combined, published_at=date, metadata=metadata)
         resolved.append(combined)
     return resolved, errors
 
 
-async def extract_article_cohort(client, policy, cohort, budget, *, articles=(), checked_at=None, hours=24):
+async def extract_article_cohort(client, policy, cohort, budget, *, articles=(), checked_at=None, hours=24, max_slots=None, learned_profile=None):
     """Select once across live listings. No historical article cache.
 
     Round-robin source queues, deduplicated before spending request slots.
@@ -267,10 +285,10 @@ async def extract_article_cohort(client, policy, cohort, budget, *, articles=(),
     """
     from collections import deque
     from fats_news.discovery.article_candidates import normalize_candidate
-    baseline = SiteProfile(site_url=policy.root_url)
+    baseline = learned_profile or SiteProfile(site_url=policy.root_url)
     if budget.remaining <= 0:
         return {}, []
-    slots = budget.remaining
+    slots = min(budget.remaining, max_slots) if max_slots is not None else budget.remaining
     if checked_at is not None:
         from datetime import timedelta
         from fats_news.parsers.dates import parse_publication_date
@@ -283,14 +301,21 @@ async def extract_article_cohort(client, policy, cohort, budget, *, articles=(),
         slots -= min(len(conflicts), 10, max(0, slots // 4))
     if slots <= 0:
         return {}, []
-    dated = {normalize_candidate(a.url, policy.root_url) for _, d in cohort for a in d.articles if a.published_at is not None}
+    # Cached rows occupy the original ranked verification slots. Without
+    # this, every cache hit refills the budget with lower-ranked candidates
+    # and a warm scan still performs the full cold request count.
+    live_dated={normalize_candidate(a.url,policy.root_url) for _,d in cohort for a in d.articles
+                if a.published_at is not None and not a.metadata.get("metadata_cache")}
+    cached={normalize_candidate(a.url,policy.root_url) for _,d in cohort for a in d.articles
+            if a.published_at is not None and a.metadata.get("metadata_cache")} - live_dated
+    dated=live_dated
     membership = {}
     queues = []
     for observation, doc in sorted(cohort, key=lambda x: x[0].url):
-        pending = {u: None for raw in [a.url for a in doc.articles if a.published_at is None] + doc.links
+        pending = {u: None for raw in [a.url for a in doc.articles if a.published_at is None or a.metadata.get("metadata_cache")] + doc.links
                    if (u := normalize_candidate(raw, policy.root_url)) and u not in dated and policy.permits(u)}
         membership[observation.url] = pending
-        ranked = rank_candidates((u for u in pending if u not in budget.seen), baseline, lastmods=doc.lastmods, limit=slots)
+        ranked = rank_candidates((u for u in pending if u not in budget.seen), baseline, lastmods=doc.lastmods, limit=slots, checked_at=checked_at, hours=hours)
         queues.append(deque(ranked))
     selected = []
     seen = set(budget.seen)
@@ -306,6 +331,12 @@ async def extract_article_cohort(client, policy, cohort, budget, *, articles=(),
             if q:
                 remaining.append(q)
         queues = remaining
+    if cached:
+        covered={u for u in selected if u in cached}
+        # Charge cached slots too, including for later cohorts within this
+        # scan, so cache reuse cannot increase the verified candidate budget.
+        await budget.reserve([u for u in selected if u in covered],len(covered))
+        selected=[u for u in selected if u not in covered]
     if not selected:
         return {}, []
     extracted = await extract_articles(client, policy, baseline, selected,

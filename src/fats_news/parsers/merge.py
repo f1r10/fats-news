@@ -2,7 +2,7 @@ from collections import defaultdict
 from dataclasses import replace
 
 from fats_news.core.models import Article
-from fats_news.parsers.dates import parse_publication_date
+from fats_news.parsers.dates import parse_publication_date, second_precision_consensus
 
 
 def merge_articles(
@@ -68,7 +68,16 @@ def merge_articles(
             if item.discovery_method
         })
 
-        if conflict or len(dates) > 1:
+        # A same-page explicit precision consensus must survive an ordinary
+        # deduplication pass, without hiding any separate sticky conflict.
+        precision=None
+        if not conflict and any(item.metadata.get("publication_precision_consensus")=="same_second_coarse_and_fine"
+                                for item in candidates):
+            precision=second_precision_consensus(dates)
+            if precision is not None and len(dates)>1:
+                metadata["publication_precision_consensus"]="same_second_coarse_and_fine"
+                metadata["publication_precision_candidates"]=sorted(d.isoformat() for d in dates)
+        if conflict or (len(dates)>1 and precision is None):
 
             metadata["publication_conflict"] = True
 
@@ -100,9 +109,8 @@ def merge_articles(
             ]
 
         published_at = (
-            next(iter(dates))
-            if len(dates) == 1 and not conflict
-            else None
+            precision if precision is not None else
+            (next(iter(dates)) if len(dates)==1 and not conflict else None)
         )
 
         result.append(

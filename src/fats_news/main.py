@@ -1,3 +1,4 @@
+import os
 import argparse
 import asyncio
 import json
@@ -301,6 +302,10 @@ def print_report(result, limit=None):
 
 
 def main():
+    import sys
+    if len(sys.argv)>1 and sys.argv[1]=="site-learn":
+        from fats_news.brain.site_learning import main as learn
+        raise SystemExit(learn(sys.argv[2:]))
 
     parser = build_parser()
 
@@ -363,7 +368,37 @@ def main():
                          args.index_fallback, args.cold, args.audit, args.no_browser))
     if args.open_on_failure and not automatic:
         parser.error("--open-on-failure requires automatic browser mode")
-    if args.index_only:
+    learned = study = None
+    partial_mode=False
+    if not any((args.direct_only,args.feeds_only,args.index_only,args.index_fallback,args.cold,args.audit,args.open_on_failure,
+                automatic_feeds,json_lists)):
+        from fats_news.brain.site_learning import lookup_plan, lookup_partial_plan, replay, mark_partial, unavailable_result, learning_path, lookup_legacy_replay
+        from fats_news.discovery.metadata_cache import metadata_path
+        import sqlite3
+        try:
+            learned,study=lookup_plan(args.url,args.hours)
+            if not learned and study:
+                learned=lookup_partial_plan(args.url,args.hours)
+                partial_mode=learned is not None
+                if not learned:
+                    learned=lookup_legacy_replay(args.url,args.hours,study)
+                    partial_mode=learned is not None
+        except (ValueError,OSError,RuntimeError,sqlite3.Error) as exc:
+            parser.error(str(exc))
+    if learned:
+        profile,proof=learned
+        try:
+            cache_path=None if args.no_learn or os.getenv("FAST_NEWS_DISABLE_METADATA_CACHE")=="1" else metadata_path(learning_path())
+            result,_,_,_=asyncio.run(replay(profile,args.hours,None,requested=args.url,limits=limits,article_budget=proof.get("article_budget"),cache_path=cache_path))
+        except (ValueError,OSError,RuntimeError) as exc:
+            parser.error(str(exc))
+        if partial_mode:
+            mark_partial(result)
+        result.reasons.append("trained_window:"+str(profile.learned_window_hours))
+        result.reasons.append("training_status:"+proof["status"])
+    elif study:
+        result=unavailable_result(args.url,args.hours,study)
+    elif args.index_only:
         index = asyncio.run(lookup_index(args.url, args.hours, max_requests=args.max_requests,
             max_total_bytes=args.max_bytes, max_elapsed_seconds=args.max_seconds))
         report = DiscoveryReport(args.url, index.checked_at, args.hours,

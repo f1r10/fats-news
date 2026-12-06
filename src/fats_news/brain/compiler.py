@@ -203,6 +203,7 @@ def compile_strategy(
     checked_at: datetime,
     hours: int = 24,
     duration_ms: float = 0.0,
+    retain_redundant_html: bool = True,
 ) -> SiteProfile:
     """
     Convert one discovery run into compact strategy memory.
@@ -505,7 +506,7 @@ def compile_strategy(
         plans.append(
             make_plan(
                 candidate,
-                (PlanRole.PRIMARY if candidate.observation.kind == SourceKind.HTML_LISTING
+                (PlanRole.PRIMARY if retain_redundant_html and candidate.observation.kind == SourceKind.HTML_LISTING
                  and candidate.recent_urls and any(p.kind == SourceKind.HTML_LISTING for p in plans)
                  and sum(c.observation.kind == SourceKind.HTML_LISTING for c in candidates) > 1
                  else PlanRole.FALLBACK),

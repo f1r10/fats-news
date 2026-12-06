@@ -19,6 +19,7 @@ from fats_news.parsers.registry import (
     ParserRegistry,
     UnsupportedDocument,
     normalize_url,
+    is_wordpress_posts,
 )
 
 
@@ -35,11 +36,40 @@ def archive_series(value):
         return parsed.scheme, parsed.netloc, match[1], match[2], 'numbered'
     return None
 
+def sitemap_sample_family(url):
+    """Recognize advertised numbered sitemap siblings, never synthesize URLs.
+
+    Preserve origin, path and all other query parameters so categories and
+    editions do not share a sampling quota.
+    """
+    parsed = urlsplit(url)
+    if "sitemap" not in parsed.path.lower():
+        return None
+    if parsed.query:
+        try:
+            pairs = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
+        except ValueError:
+            return None
+        paging = [(key, value) for key, value in pairs
+                  if key.lower() in {"page", "pageindex", "pagenumber"}]
+        if len(paging) != 1 or not re.fullmatch(r"[0-9]{1,9}", paging[0][1]):
+            return None
+        key = paging[0][0]
+        other = tuple(sorted((k, v) for k, v in pairs if k != key))
+        return parsed.scheme, parsed.netloc, parsed.path, key, other
+    if archive_partition(url) is not None:
+        return None
+    match = re.fullmatch(r"(.*?)([0-9]{1,9})(\.xml(?:\.gz)?)", parsed.path, re.I)
+    if match:
+        return parsed.scheme, parsed.netloc, match[1], match[3], "numbered"
+    return None
+
+
 def source_priority(url, now, hours, lastmod=None):
     """Ranking heuristic; never a publication-date proof."""
 
     path = urlsplit(url).path.lower()
-    score = 0
+    score = 65 if is_wordpress_posts(url) else 0
 
     if any(word in path for word in ("rss", "atom", "feed")):
         score += 55
@@ -186,6 +216,9 @@ class SourceDiscovery:
     truncated: bool = False
     pagination_incomplete: bool = False
     authorized_source_roots: tuple[str, ...] = ()
+    # Final report only, set by guarded SITE-LEARN corroboration.
+    # Per-source evidence remains untouched.
+    publication_resolved_articles: list[Article] | None = None
 
 
 async def fetch_source(
@@ -200,6 +233,8 @@ async def fetch_source(
     html_budget: int = 0,
     article_request_budget=None,
     defer_html: bool = False,
+    explicit_listing: bool = False,
+    early_page_budget: int | None = None,
 ) -> SourceFetch:
 
     started = time.perf_counter()
@@ -281,7 +316,14 @@ async def fetch_source(
 
                 listing_articles = parse_listing_html(response.content, response.url)
                 article_page = parse_article_html(response.content, response.url) if not listing_articles else None
-                if article_page is not None and article_page.url == response.url and response.url != policy.root_url:
+                from fats_news.discovery.article_candidates import has_repeated_headline_links
+                ambiguous_listing = (
+                    explicit_listing and article_page is not None
+                    and article_page.published_at is None
+                    and not article_page.metadata.get("publication_conflict")
+                    and has_repeated_headline_links(response.content, response.url)
+                )
+                if article_page is not None and article_page.url == response.url and response.url != policy.root_url and not ambiguous_listing:
                     # A leaf mistakenly selected as a listing must not become
                     # a reusable catalogue of unrelated recommendations.
                     document = ParsedDocument(articles=[article_page], kind=SourceKind.ARTICLE,
@@ -311,6 +353,8 @@ async def fetch_source(
         pagination_incomplete = False
         if document.parser_id == 'inferred_json_list':
             warnings.append(f"{url}: inferred JSON snapshot coverage is provisional")
+        if document.parser_id == 'known_xinhua_list':
+            warnings.append(f"{url}: configured publisher JSON snapshot coverage is provisional")
 
         # Structured feeds may contain links to syndication partners or
         # advertisements. Only publisher-owned article URLs are results.
@@ -321,7 +365,7 @@ async def fetch_source(
         if rejected != len(document.articles):
             warnings.append(f"{url}: {rejected - len(document.articles)} out-of-scope articles rejected")
 
-        if document.parser_id == "rss1":
+        if document.parser_id in ("rss1", "known_xinhua_list"):
             from fats_news.discovery.articles import extract_articles, ArticleRequestBudget
             from fats_news.parsers.merge import merge_articles
             pending = [a.url for a in document.articles if a.published_at is None]
@@ -330,11 +374,12 @@ async def fetch_source(
                 if client.article_request_budget is None:
                     client.article_request_budget = ArticleRequestBudget(budget)
                 extracted = await extract_articles(client, policy, html_profile or SiteProfile(site_url=policy.root_url),
-                    pending, max_candidates=budget, request_budget=client.article_request_budget)
+                    pending, max_candidates=min(budget, 12) if document.parser_id == "known_xinhua_list" else budget,
+                    request_budget=client.article_request_budget, checked_at=checked_at, hours=hours)
                 document.articles = merge_articles(document.articles + extracted.articles)
                 warnings.extend(extracted.errors)
                 if any(a.published_at is None for a in document.articles):
-                    warnings.append(f"{url}: RSS 1.0 publication dates remain unverified")
+                    warnings.append(f"{url}: {document.parser_id} publication dates remain unverified")
 
         if document.parser_id == "wordpress_posts":
 
@@ -495,6 +540,15 @@ async def fetch_source(
             if page_limit < 1:
                 raise ValueError("Invalid pagination depth")
             while next_links:
+                # An undated listing needs article verification more than
+                # another unverified navigation page. Preserve enough of
+                # the shared document budget for other independent roots.
+                # This optimization is only for early catalog discovery.
+                if (early_page_budget is not None and depth >= early_page_budget
+                        and not any(a.published_at is not None for a in document.articles)):
+                    pagination_incomplete = True
+                    warnings.append(f"{url}: undated listing pagination deferred for article verification")
+                    break
                 # Multiple distinct next links are ambiguous; do not guess.
                 if len(next_links) != 1:
                     pagination_incomplete = True
@@ -546,6 +600,7 @@ async def fetch_source(
 
         if html_budget and document.kind in (
             SourceKind.URL_SITEMAP,
+            SourceKind.NEWS_SITEMAP,
             SourceKind.HTML_LISTING,
         ):
 
@@ -583,6 +638,8 @@ async def fetch_source(
                     lastmods=document.lastmods,
                     max_candidates=html_budget,
                     request_budget=article_request_budget,
+                    checked_at=checked_at,
+                    hours=hours,
                 )
 
                 attempted = extracted.attempted_urls
@@ -722,6 +779,11 @@ async def discover_sources(
     html_listing_urls: set[str] | None = None,
     prefer_wordpress: bool = False,
     expand_inventory_urls: tuple[str, ...] = (),
+    early_listing_urls: set[str] | None = None,
+    preferred_root_urls: set[str] | None = None,
+    reserve_recovery: bool = False,
+    reuse_known_dates: bool = False,
+    known_articles=(),
 ) -> SourceDiscovery:
 
     if hours <= 0:
@@ -765,6 +827,8 @@ async def discover_sources(
     deferred_temporal = set()
     deferred_unhealthy = set()
     deferred_costly = set()
+    deferred_sampled = set()
+    sitemap_children = set()
     hard_limit = adaptive_cap(
         max_sources, enabled=prefer_wordpress or not follow_indexes,
     )
@@ -805,9 +869,15 @@ async def discover_sources(
         if policy.permits(url)
     ]
 
+    # Explicit, policy-permitted catalog hints only. These are scheduling
+    # priorities, not coverage guarantees or permission overrides.
+    early_html = set(active_html).intersection(early_listing_urls or ()) if prefer_wordpress and follow_indexes else set()
+    preferred_roots = root_candidates.intersection(preferred_root_urls or ()) if prefer_wordpress and follow_indexes else set()
+
     html_budgets = {}
     article_request_budget = None
     html_cohort = []
+    recovery_cohort = []
 
     if active_html:
 
@@ -818,10 +888,13 @@ async def discover_sources(
         if budget < 1:
             raise ValueError("Invalid HTML extraction budget")
 
-        each, remainder = divmod(budget, len(active_html))
+        # Early listings should not monopolize all article slots before
+        # structured sitemap candidates have even been discovered.
+        early_budget = max(1, budget * 3 // 5) if reserve_recovery and early_html else budget
+        each, remainder = divmod(early_budget, len(active_html))
 
         html_budgets = {
-            url: (budget if len(active_html) > 1 else each + int(index < remainder))
+            url: (each + int(index < remainder) if url in early_html or len(active_html) == 1 else budget)
             for index, url in enumerate(active_html)
         }
         from fats_news.discovery.articles import ArticleRequestBudget
@@ -852,11 +925,14 @@ async def discover_sources(
             return
 
         if follow_indexes and relation == "sitemap_child":
+            sitemap_children.add(url)
             partition = archive_partition(url)
             if partition is not None:
                 partition_keys[url] = partition
-                if lastmod is not None and lastmod >= checked_at - timedelta(hours=hours, days=1):
-                    fresh_partitions.add(url)
+            # Fresh lastmod evidence also protects numbered/query-based
+            # children without a date-shaped path.
+            if lastmod is not None and checked_at - timedelta(hours=hours, days=1) <= lastmod <= checked_at:
+                fresh_partitions.add(url)
 
         priority = source_priority(
             url,
@@ -908,6 +984,10 @@ async def discover_sources(
             policy.root_url,
         )
 
+    # Leave shared capacity for later article verification and browser
+    # recovery. Only optimized cold discovery opts into this soft cap.
+    recovery_ceiling = client.source_documents + max(1, int(
+        (client.max_source_documents - client.source_documents) * .65))
     live_extension = 0
     live_reserve = int(os.getenv("FAST_NEWS_LIVE_SIBLING_RESERVE", "12"))
     if not 0 <= live_reserve <= 24:
@@ -960,6 +1040,29 @@ async def discover_sources(
             result.errors.append("Host rate limited; source expansion stopped")
             break
 
+        if reserve_recovery and prefer_wordpress and follow_indexes:
+            cutoff = checked_at - timedelta(hours=hours)
+            observed = {obs.url: obs for obs in result.observations}
+            # A fully dated catalog feed/news-sitemap cohort covering the
+            # time boundary is sufficient for an explicitly provisional
+            # first pass. Do not treat omitted editions as covered.
+            direct_kinds = {SourceKind.RSS, SourceKind.ATOM, SourceKind.NEWS_SITEMAP}
+            cohort = [observed.get(url) for url in preferred_roots]
+            if (cohort and not early_html and not policy.authorized_source_roots
+                    and not result.pagination_incomplete
+                    and not any(depths.get(url, 0) > 0 for url in queue)
+                    and all(obs is not None and obs.success and obs.kind in direct_kinds
+                            and obs.articles_found > 0 and obs.articles_found == obs.dated_articles
+                            for obs in cohort)
+                    and any(obs.recent_articles and obs.oldest_published_at is not None
+                            and obs.oldest_published_at < cutoff for obs in cohort)):
+                result.errors.append("Dated catalog cohort spans the requested window; remaining inventory deferred, coverage is provisional")
+                break
+            if (client.source_documents >= recovery_ceiling
+                    and not any(url in root_candidates or depths.get(url, 0) > 0 for url in queue)):
+                result.errors.append("Discovery soft budget reached; capacity reserved for recovery; coverage is provisional")
+                break
+
         if prefer_wordpress and follow_indexes:
 
             wordpress_parents = {
@@ -986,7 +1089,7 @@ async def discover_sources(
             if (
                 wordpress_parents
                 and not wordpress_ready
-                and wordpress_endpoint not in scheduled
+                and not any(is_wordpress_posts(value) for value in scheduled)
                 and policy.permits(wordpress_endpoint)
             ):
 
@@ -1107,6 +1210,42 @@ async def discover_sources(
                 if not queue:
                     break
 
+        # Sample only large, homogeneous advertised sitemap families.
+        # Three successful undated URL maps are evidence of extraction cost,
+        # not evidence that the remaining articles are old. Preserve every
+        # edge, flag provisional coverage and leave broad audit unchanged.
+        sampled_families = set()
+        if prefer_wordpress and follow_indexes and queue:
+            from collections import Counter
+            pending_families = Counter(
+                family for url in queue
+                if url in sitemap_children and not depths.get(url, 0)
+                and (family := sitemap_sample_family(url)) is not None
+            )
+            ordinary_samples = Counter()
+            informative_families = set()
+            for obs in result.observations:
+                family = sitemap_sample_family(obs.url)
+                if family is None or not obs.success:
+                    continue
+                if obs.kind in (SourceKind.URL_SITEMAP, SourceKind.NEWS_SITEMAP) and obs.items_found and not obs.dated_articles:
+                    ordinary_samples[family] += 1
+                else:
+                    informative_families.add(family)
+            sampled_families = {family for family, count in ordinary_samples.items()
+                                if count >= 3 and count + pending_families[family] >= 12
+                                and family not in informative_families}
+            deferred_sampled.update(
+                url for url in queue
+                if url in sitemap_children and url not in root_candidates
+                and url not in fresh_partitions and not depths.get(url, 0)
+                and sitemap_sample_family(url) in sampled_families
+            )
+            if deferred_sampled:
+                queue = deque(url for url in queue if url not in deferred_sampled)
+                if not queue:
+                    break
+
         def scheduling_priority(url):
             # Advertised roots and pagination first. A large dated archive
             # family must not starve independent feeds/indexes. Keep the
@@ -1117,6 +1256,10 @@ async def discover_sources(
                     return (3, priorities[url])
                 if url == wordpress_endpoint:
                     return (4, priorities[url])
+                if url in preferred_roots and url not in early_html and part is None:
+                    return (2.8, priorities[url])
+                if url in early_html:
+                    return (2.5, priorities[url])
                 if url in root_candidates and part is None:
                     return (2, priorities[url])
                 if ((part is None and archive_series(url) is None) or
@@ -1148,7 +1291,7 @@ async def discover_sources(
         batch = []
 
         batch_limit = min(workers, remaining)
-        if follow_indexes and (adaptive or (prefer_wordpress and (partition_keys or any(archive_series(u) for u in queue)))):
+        if follow_indexes and (adaptive or early_html or (prefer_wordpress and (partition_keys or any(archive_series(u) or sitemap_sample_family(u) for u in queue)))):
             batch_limit = min(batch_limit, 3)
 
         # Evaluate the API before starting another archive batch.
@@ -1190,7 +1333,11 @@ async def discover_sources(
                     html_profile=html_profile,
                     html_budget=html_budgets.get(url, 0),
                     article_request_budget=article_request_budget,
-                    defer_html=len(active_html) > 1,
+                    defer_html=(reuse_known_dates or len(active_html) > 1) and url not in early_html,
+                    explicit_listing=url in early_html or (
+                        not follow_indexes and url in active_html
+                    ),
+                    early_page_budget=2 if url in early_html and len(early_html) > 1 else None,
                 )
 
         fetched = await asyncio.gather(*(fetch_scheduled(url) for url in batch))
@@ -1263,7 +1410,7 @@ async def discover_sources(
                     )
                 )
 
-            if len(active_html) > 1 and observation.url in html_budgets and document.kind == SourceKind.HTML_LISTING:
+            if (reuse_known_dates or len(active_html) > 1) and observation.url in html_budgets and observation.url not in early_html and document.kind == SourceKind.HTML_LISTING:
                 html_cohort.append((observation, document))
 
             result.articles.extend(
@@ -1273,6 +1420,32 @@ async def discover_sources(
             result.source_articles[observation.url] = list(
                 document.articles
             )
+
+            if (reserve_recovery and prefer_wordpress and follow_indexes) or not follow_indexes:
+                # A news sitemap or feed explicitly advertises articles.
+                # Ordinary maps qualify only as live scheduling candidates,
+                # never as evidence of publication time.
+                parts = urlsplit(observation.url)
+                leaf = parts.path.rsplit("/", 1)[-1].lower()
+                query = dict(parse_qsl(parts.query))
+                part = archive_partition(observation.url)
+                window_start = checked_at - timedelta(hours=hours, days=1)
+                recent_query = False
+                try:
+                    query_day = datetime.strptime(query.get("date", ""), "%Y-%m-%d").date()
+                    recent_query = window_start.date() <= query_day <= checked_at.date()
+                except ValueError:
+                    pass
+                live_map = (observation.url in preferred_roots or "latest" in leaf
+                    or recent_query or (part is not None and part[1] <= checked_at and part[2] > window_start))
+                structured = document.kind in {SourceKind.NEWS_SITEMAP, SourceKind.RSS, SourceKind.ATOM, SourceKind.JSON_API}
+                if ((structured and any(a.published_at is None for a in document.articles))
+                        or (document.kind == SourceKind.URL_SITEMAP and live_map and document.links)):
+                    from dataclasses import replace
+                    # Feed pagination/navigation URLs must not become
+                    # article candidates. Ordinary sitemap links are allowed.
+                    candidate_doc = replace(document, links=document.links if document.kind == SourceKind.URL_SITEMAP else [])
+                    recovery_cohort.append((observation, candidate_doc))
 
             parent = (
                 observation.final_url
@@ -1358,14 +1531,77 @@ async def discover_sources(
             # Article Metadata fallback sonradan
             # ayrıca büdcə ilə işləyəcək.
 
+    if (recovery_cohort and not any(o.recent_articles for o in result.observations)
+            and not client.resource_limited and not client.access_blocked(policy.root_url)
+            and not client.rate_limited(policy.root_url) and not client.server_blocked(policy.root_url)):
+        from fats_news.discovery.articles import ArticleRequestBudget, extract_article_cohort
+        from fats_news.parsers.merge import merge_articles
+        if client.article_request_budget is None:
+            client.article_request_budget = ArticleRequestBudget(int(os.getenv("FAST_NEWS_MAX_ARTICLE_REQUESTS", "40")))
+        # Recovery is bounded, balanced across explicit sources, and
+        # shares the same deduplication and hard request budget.
+        verified, extraction_errors = await extract_article_cohort(
+            client, policy, recovery_cohort, client.article_request_budget,
+            articles=result.articles, checked_at=checked_at, hours=hours, max_slots=16)
+        result.errors.extend(extraction_errors)
+        if verified:
+            result.errors.append("Bounded structured article verification; coverage is provisional")
+        for observation, document in recovery_cohort:
+            rows = verified.get(observation.url, [])
+            if not rows:
+                continue
+            combined = merge_articles(result.source_articles[observation.url] + rows)
+            result.articles.extend(rows)
+            result.source_articles[observation.url] = combined
+            dates = [a.published_at for a in combined if a.published_at is not None]
+            observation.articles_found = len(combined)
+            observation.dated_articles = len(dates)
+            observation.oldest_published_at = min(dates, default=None)
+            observation.newest_published_at = max(dates, default=None)
+            observation.recent_articles = len({a.url for a in combined if a.published_at is not None
+                and checked_at - timedelta(hours=hours) <= a.published_at <= checked_at})
+            # Sitemap verification can replay through the existing HTML
+            # extraction route. Keep feed/API parser identity and pagination;
+            # warm source execution also checks their undated candidates.
+            if document.kind in {SourceKind.NEWS_SITEMAP, SourceKind.URL_SITEMAP}:
+                observation.kind = SourceKind.HTML_LISTING
+                observation.structure_signature = "html_listing:v1:" + document.kind.value
+                observation.parser_id = "html_listing"
+
     if html_cohort and article_request_budget is not None and not client.resource_limited and not client.access_blocked(policy.root_url) and not client.rate_limited(policy.root_url) and not client.server_blocked(policy.root_url):
         from fats_news.discovery.articles import extract_article_cohort
         from fats_news.parsers.merge import merge_articles
-        verified, extraction_errors = await extract_article_cohort(client, policy, html_cohort, article_request_budget, articles=result.articles, checked_at=checked_at, hours=hours)
+        if reuse_known_dates:
+            from fats_news.discovery.article_candidates import normalize_candidate
+            from dataclasses import replace
+            # Prefer current evidence; metadata cache is optional and
+            # cannot replace an explicit or conflicting live timestamp.
+            # Copies represent membership, not independent corroboration.
+            from fats_news.discovery.article_identity import article_identity, merge_identity
+            live=merge_identity(list(known_articles)+result.articles)
+            existing={article_identity(a.url):a for a in live
+                      if a.published_at is not None and not a.metadata.get("publication_conflict") and policy.permits(a.url)}
+            conflicts={article_identity(a.url) for a in live if a.metadata.get("publication_conflict")}
+            cache=getattr(client,"metadata_cache",None)
+            if cache is not None:
+                candidates={u for _,doc in html_cohort for raw in doc.links+[a.url for a in doc.articles]
+                            if (u:=normalize_candidate(raw,policy.root_url)) and policy.permits(u)
+                            and article_identity(u) not in existing and article_identity(u) not in conflicts}
+                for row in merge_identity(cache.get_many(candidates,policy)):
+                    if row.published_at is not None and not row.metadata.get("publication_conflict"):
+                        existing.setdefault(article_identity(row.url),row)
+            for observation,document in html_cohort:
+                urls={u for raw in document.links+[a.url for a in document.articles]
+                      if (u:=normalize_candidate(raw,policy.root_url)) and article_identity(u) in existing and policy.permits(u)}
+                document.articles=merge_articles(document.articles+[
+                    replace(existing[article_identity(u)],url=u,metadata=dict(existing[article_identity(u)].metadata))
+                    for u in sorted(urls)])
+        verified, extraction_errors = await extract_article_cohort(client, policy, html_cohort, article_request_budget, articles=result.articles, checked_at=checked_at, hours=hours,
+            learned_profile=html_profile if reuse_known_dates else None)
         result.errors.extend(extraction_errors)
         for observation, document in html_cohort:
             combined = merge_articles(document.articles + verified.get(observation.url, []))
-            result.articles.extend(verified.get(observation.url, []))
+            result.articles.extend(combined if reuse_known_dates else verified.get(observation.url, []))
             result.source_articles[observation.url] = combined
             dates = [a.published_at for a in combined if a.published_at is not None]
             observation.articles_found = len(combined)
@@ -1378,9 +1614,11 @@ async def discover_sources(
         result.pagination_incomplete = True
         result.errors.append("Pending pagination pages were not fetched")
 
-    result.truncated |= bool(queue or deferred_archives or deferred_temporal or deferred_unhealthy or deferred_costly or client.resource_limited or client.rate_limited(policy.root_url)
+    result.truncated |= bool(queue or deferred_archives or deferred_temporal or deferred_unhealthy or deferred_costly or deferred_sampled or client.resource_limited or client.rate_limited(policy.root_url)
                             or client.access_blocked(policy.root_url))
 
+    if deferred_sampled:
+        result.errors.append(f"Deferred {len(deferred_sampled)} sampled undated sitemap siblings; coverage is provisional")
     if deferred_temporal:
         result.errors.append(f"Deferred {len(deferred_temporal)} older temporal sibling sources; coverage is provisional")
     if deferred_unhealthy:

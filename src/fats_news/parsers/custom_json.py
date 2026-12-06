@@ -11,7 +11,7 @@ import unicodedata
 from urllib.parse import urljoin, urlsplit
 
 from fats_news.core.models import Article, SourceKind
-from fats_news.parsers.dates import parse_publication_date
+from fats_news.parsers.registry import publisher_publication
 
 MAX_ROWS = 2000
 MAX_NODES = 128
@@ -69,9 +69,9 @@ def _at(row, path):
     return row
 
 
-def _timestamp(value):
+def _timestamp(value, url):
     if isinstance(value, str):
-        return parse_publication_date(value), 'text'
+        return publisher_publication(value, url), 'text'
     if type(value) not in (int, float):
         return None, None
     # Distinguish Unix seconds from milliseconds by non-overlapping date
@@ -136,7 +136,7 @@ def infer_article_list(data, base_url):
             title = clean_text(_at(row, title_path))
             if title:
                 title = ' '.join(''.join(c for c in title if unicodedata.category(c) not in ('Cc', 'Cf')).split())
-            dt, unit = _timestamp(_at(row, date_path))
+            dt, unit = _timestamp(_at(row, date_path), url or base_url)
             if not url or not title or dt is None:
                 break
             units.add(unit)
@@ -155,3 +155,34 @@ def infer_article_list(data, base_url):
     if len(matches) != 1:
         raise UnsupportedDocument('No unambiguous custom article collection')
     return matches[0]
+
+
+# Exact endpoint and field names from the supplied publisher profile.
+# Unlike schema inference, a known mapping may preserve undated articles.
+XINHUA_LIST = 'https://english.news.cn/list/ds_a950c54446a0421f9b94c0b053efdf33.json'
+
+
+def parse_known_article_list(data, base_url):
+    from fats_news.parsers.registry import ParsedDocument, UnsupportedDocument, clean_text
+    if base_url != XINHUA_LIST:
+        return None
+    rows = data.get('datasource') if isinstance(data, dict) else None
+    if not isinstance(rows, list) or len(rows) > MAX_ROWS:
+        raise UnsupportedDocument('Invalid Xinhua collection schema')
+    articles = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise UnsupportedDocument('Invalid Xinhua collection row')
+        url = _link(row.get('publishUrl'), base_url)
+        title = clean_text(row.get('title'))
+        raw = row.get('publishTime')
+        if not url or not title or not isinstance(raw, str) or not raw.strip() or len(raw) > 160:
+            continue
+        dt, _ = _timestamp(raw, url)
+        articles.append(Article(url=url, title=title[:1000], published_at=dt,
+            source=base_url, discovery_method='known_xinhua_list',
+            metadata={'publication_field': 'publishTime', 'publication_raw': raw}))
+    if rows and not articles:
+        raise UnsupportedDocument('No valid Xinhua article entries')
+    return ParsedDocument(kind=SourceKind.JSON_API, parser_id='known_xinhua_list',
+                          articles=articles, structure_signature='known_xinhua_list:v1')

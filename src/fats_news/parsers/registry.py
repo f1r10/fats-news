@@ -133,6 +133,13 @@ def decode_document(body: bytes, *, extra_limit=None, account=None) -> bytes:
     return body
 
 
+def publisher_publication(value, url):
+    # Lazy import avoids the registry -> HTML parser -> registry dependency cycle.
+    # Only the existing exact-host publication context may supply a missing timezone.
+    from fats_news.parsers.html_publication import resolve_publication
+    return resolve_publication(value, url)
+
+
 def parse_sitemap(
     root,
     base_url: str,
@@ -214,7 +221,7 @@ def parse_sitemap(
                     news,
                     qname(NEWS_NS, "title"),
                 ),
-                published_at=parse_publication_date(published),
+                published_at=publisher_publication(published, url),
                 source=child_text(
                     publication,
                     qname(NEWS_NS, "name"),
@@ -226,6 +233,7 @@ def parse_sitemap(
                         qname(NEWS_NS, "language"),
                     ),
                     "publication_field": "news:publication_date",
+                    "publication_raw": published[:160] if published else None,
                 },
             )
         )
@@ -292,13 +300,12 @@ def parse_rss(root, base_url: str) -> ParsedDocument:
             Article(
                 url=url,
                 title=child_text(item, "title"),
-                published_at=parse_publication_date(
-                    child_text(item, "pubDate")
-                ),
+                published_at=publisher_publication(child_text(item, "pubDate"), url),
                 source=source,
                 discovery_method="rss",
                 metadata={
                     "publication_field": "pubDate",
+                    "publication_raw": (child_text(item, "pubDate") or "")[:160] or None,
                 },
             )
         )
@@ -323,7 +330,7 @@ def parse_rdf_rss(root, base_url: str) -> ParsedDocument:
         # Keep its raw evidence but do not confirm it without an issued value.
         result.articles.append(Article(url=url,
             title=child_text(item, qname(RSS1_NS, "title")),
-            published_at=parse_publication_date(issued), source=source,
+            published_at=publisher_publication(issued, url), source=source,
             discovery_method="rss1", metadata={"publication_field": "dcterms:issued",
                 "feed_date_raw": raw_date}))
     for link in channel.findall(qname(ATOM_NS, "link")):
@@ -391,16 +398,12 @@ def parse_atom(root, base_url: str, namespace=ATOM_NS) -> ParsedDocument:
                     entry,
                     qname(namespace, "title"),
                 ),
-                published_at=parse_publication_date(
-                    child_text(
-                        entry,
-                        qname(namespace, published_field),
-                    )
-                ),
+                published_at=publisher_publication(child_text(entry, qname(namespace, published_field)), url),
                 source=source,
                 discovery_method="atom",
                 metadata={
                     "publication_field": published_field,
+                    "publication_raw": (child_text(entry, qname(namespace, published_field)) or "")[:160] or None,
                 },
             )
         )
@@ -468,13 +471,12 @@ def parse_json_feed(
             Article(
                 url=url,
                 title=clean_text(item.get("title")),
-                published_at=parse_publication_date(
-                    item.get("date_published")
-                ),
+                published_at=publisher_publication(item.get("date_published"), url),
                 source=source,
                 discovery_method="json_feed",
                 metadata={
                     "publication_field": "date_published",
+                    "publication_raw": item["date_published"][:160] if isinstance(item.get("date_published"), str) else None,
                 },
             )
         )
@@ -518,7 +520,7 @@ def parse_jsonapi_articles(data, base_url):
         if url is None:
             raise UnsupportedDocument("Missing public article URL")
         fields = [field for field in ("datePublished", "date_published") if field in attrs]
-        dates = [parse_publication_date(attrs[field]) for field in fields]
+        dates = [publisher_publication(attrs[field], url) for field in fields]
         conflict = len(set(d for d in dates if d is not None)) > 1
         published = dates[0] if dates and not conflict and all(d == dates[0] for d in dates) else None
         result.articles.append(Article(url=url, title=clean_text(attrs.get("title")),
@@ -640,8 +642,9 @@ class ParserRegistry:
                 return parse_jsonapi_articles(data, base_url)
             if not allow_custom_json or (isinstance(data, dict) and 'version' in data):
                 return parse_json_feed(body, base_url)
-            from fats_news.parsers.custom_json import infer_article_list
-            return infer_article_list(data, base_url)
+            from fats_news.parsers.custom_json import infer_article_list, parse_known_article_list
+            known = parse_known_article_list(data, base_url)
+            return known if known is not None else infer_article_list(data, base_url)
 
         parser = etree.XMLParser(
             resolve_entities=False,

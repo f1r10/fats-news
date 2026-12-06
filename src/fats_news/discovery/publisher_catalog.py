@@ -11,6 +11,7 @@ from fats_news.discovery.canonical import canonical_root
 MAX_CATALOG_BYTES = 4 * 1024 * 1024
 MAX_SITES = 10000
 MAX_HINTS = 16
+MAX_LISTING_HINTS = 4
 HOST_RE = re.compile(r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z')
 
 
@@ -51,7 +52,7 @@ def load_catalog(path=None):
     return payload['sites']
 
 
-def catalog_sources(policy, *, path=None):
+def catalog_sources(policy, *, path=None, listing=False):
     """Return only currently permitted exact-origin source hints.
 
     Cross-origin hints remain diagnostics, never become authorization. A
@@ -64,13 +65,15 @@ def catalog_sources(policy, *, path=None):
     entry = sites.get(canonical_root(policy.root_url), {})
     if not isinstance(entry, dict):
         raise ValueError('Invalid catalog publisher entry')
-    values = entry.get('sources', [])
-    if not isinstance(values, list) or len(values) > MAX_HINTS:
-        raise ValueError('Invalid catalog source list (maximum 16)')
+    field = 'listing_sources' if listing else 'sources'
+    limit = MAX_LISTING_HINTS if listing else MAX_HINTS
+    values = entry.get(field, [])
+    if not isinstance(values, list) or len(values) > limit:
+        raise ValueError(f'Invalid catalog {field} list (maximum {limit})')
     found = []
     for value in values:
         try:
-            url = public_url(value, endpoint=True)
+            url = public_url(value, endpoint=not listing)
         except (ValueError, UnicodeError):
             continue
         if not policy.in_scope(url):
