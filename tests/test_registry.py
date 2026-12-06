@@ -327,3 +327,26 @@ def test_structure_signature_is_domain_independent():
 
     assert first.structure_signature == second.structure_signature
     assert first.parser_id == second.parser_id
+
+
+@pytest.mark.parametrize("tag",["pubDate","pubdate"])
+def test_reviewed_masrawy_rss_date_format_with_explicit_zone(tag,monkeypatch):
+    # The date format and path shape were observed in the publisher feed.
+    # This minimal fixture is not a byte-for-byte network response.
+    url="https://www.masrawy.com/news/news_egypt/details/2026/12/6/3090069/story"
+    xml=f"<rss><channel><item><link>{url}</link><title>Story</title><{tag}>12/6/2026 9:42:47 PM</{tag}></item></channel></rss>".encode()
+    monkeypatch.delenv("FAST_NEWS_SITE_TIMEZONES",raising=False)
+    a=ParserRegistry().parse(xml,"https://www.masrawy.com/rss/feed/35/egypt").articles[0]
+    assert a.published_at is None
+    assert a.metadata["publication_raw"]=="12/6/2026 9:42:47 PM"
+    monkeypatch.setenv("FAST_NEWS_SITE_TIMEZONES",'{"www.masrawy.com":"Africa/Cairo"}')
+    a=ParserRegistry().parse(xml,"https://www.masrawy.com/rss/feed/35/egypt").articles[0]
+    assert a.published_at==datetime(2026,12,6,19,42,47,tzinfo=timezone.utc)
+    assert ParserRegistry().parse(xml.replace(b"12/6/2026",b"6/12/2026"),"https://www.masrawy.com/rss/feed/35/egypt").articles[0].published_at is None
+
+
+def test_rss_lowercase_explicit_field_conflict_is_not_silently_overridden():
+    xml=b"<rss><channel><item><link>https://example.com/news/1</link><pubDate>Sun, 06 Dec 2026 12:00:00 GMT</pubDate><pubdate>Sun, 06 Dec 2026 13:00:00 GMT</pubdate></item></channel></rss>"
+    a=ParserRegistry().parse(xml,BASE).articles[0]
+    assert a.published_at is None
+    assert a.metadata["publication_conflict"]

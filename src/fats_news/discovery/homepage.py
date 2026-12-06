@@ -417,7 +417,8 @@ def is_feed_directory(element, url, root):
                      or leaf=="rss" and element.tag=="a")))
 
 
-async def discover_feed_directories(client, result, urls):
+async def discover_feed_directories(client, result, urls, *, candidate_limit=32):
+    candidate_limit=min(64,max(1,candidate_limit))
     policy = result.policy
     if len(urls) > 2:
         result.errors.append("Feed directory limit reached; coverage provisional")
@@ -467,15 +468,15 @@ async def discover_feed_directories(client, result, urls):
                         found.append(endpoint)
                 else:
                     policy.record_external_hint(endpoint)
-            if len(found) > 32:
+            if len(found) > candidate_limit:
                 result.errors.append(f"Feed directory {url}: candidate cap reached; coverage provisional")
             # Remove confirmed HTML directory itself from structured candidates.
-            result.feed_urls = unique_urls([u for u in result.feed_urls if u != url] + found[:32])
+            result.feed_urls = unique_urls([u for u in result.feed_urls if u != url] + found[:candidate_limit])
             candidates = [u for u in result.candidate_urls if u != url]
             if found and not had_explicit_sources:
                 common = {normalize_url(path, policy.root_url) for path in COMMON_SOURCE_PATHS}
                 candidates = [u for u in candidates if u not in common]
-            result.candidate_urls = unique_urls(candidates + found[:32])
+            result.candidate_urls = unique_urls(candidates + found[:candidate_limit])
         except Exception as exc:
             result.errors.append(f"Feed directory {url}: {type(exc).__name__}: {exc}")
 
@@ -486,6 +487,7 @@ async def discover_homepage(
     *,
     policy: AccessPolicy | None = None,
     allow_origin_change: bool = True,
+    feed_directory_limit: int = 32,
 ) -> HomepageDiscovery:
 
     root = site_root(target_url)
@@ -816,7 +818,7 @@ async def discover_homepage(
             if client.rate_limited(current_root):
                 break
             alternative = await discover_homepage(
-                client, hint_root, allow_origin_change=False,
+                client, hint_root, allow_origin_change=False,feed_directory_limit=feed_directory_limit,
             )
             if (not alternative.policy.allowed
                 or alternative.policy.root_url != hint_root
@@ -840,9 +842,13 @@ async def discover_homepage(
     # never as a complete source or proof of publication dates.
     reviewed={"https://www.masrawy.com/":(
         "https://www.masrawy.com/rss/feed/35/%D8%A3%D8%AE%D8%A8%D8%A7%D8%B1%20%D9%85%D8%B5%D8%B1-%D8%B3%D9%8A%D8%A7%D8%B3%D8%A9",)}
-    for endpoint in reviewed.get(result.policy.root_url,()):
-        if result.policy.permits(endpoint):
-            result.feed_urls=unique_urls(result.feed_urls+[endpoint])
-            result.candidate_urls=unique_urls(result.candidate_urls+[endpoint])
-    await discover_feed_directories(client, result, directory_urls)
+    await discover_feed_directories(client, result, directory_urls,candidate_limit=feed_directory_limit)
+    # Prefer the currently advertised endpoint over the reviewed historical
+    # slug alias for the same category. Use the old endpoint only as a hint
+    # when the live directory did not expose category 35.
+    if not any(re.match(r"^/(?:rss/feed|rssfeed)/35(?:/|$)",urlsplit(u).path,re.I) for u in result.feed_urls):
+        for endpoint in reviewed.get(result.policy.root_url,()):
+            if result.policy.permits(endpoint):
+                result.feed_urls=unique_urls(result.feed_urls+[endpoint])
+                result.candidate_urls=unique_urls(result.candidate_urls+[endpoint])
     return result

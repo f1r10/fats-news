@@ -167,6 +167,32 @@ def local_timestamp(value, *, calendar=None):
     return None
 
 
+def reviewed_masrawy_clock(value, url):
+    """Observed Masrawy RSS clock: M/D/YYYY h:mm:ss AM/PM.
+
+    Do not generalize ambiguous numeric date order to other publishers.
+    The advertised article path must corroborate the calendar day;
+    it never supplies a publication timestamp by itself.
+    """
+    if not isinstance(value,str) or len(value)>160:
+        return None
+    parsed=urlsplit(url)
+    if parsed.hostname not in {"masrawy.com","www.masrawy.com"} or parsed.username or parsed.password:
+        return None
+    raw=re.fullmatch(r"(\d{1,2})/(\d{1,2})/(20\d{2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+(AM|PM)",
+        " ".join(value.split()),re.I)
+    path=re.search(r"/details/(20\d{2})/(\d{1,2})/(\d{1,2})/\d+/",parsed.path)
+    if not raw or not path:
+        return None
+    month,day,year,hour,minute,second=map(int,raw.groups()[:6])
+    if (year,month,day)!=tuple(map(int,path.groups())) or not 1<=hour<=12:
+        return None
+    try:
+        return datetime(year,month,day,hour%12+(12 if raw[7].upper()=="PM" else 0),minute,second)
+    except ValueError:
+        return None
+
+
 def resolve_publication(value, url):
 
     explicit = parse_publication_date(value)
@@ -180,6 +206,9 @@ def resolve_publication(value, url):
         value,
         calendar=calendar,
     )
+
+    if local is None and calendar in (None,"gregorian"):
+        local=reviewed_masrawy_clock(value,url)
 
     if local is None or not zone_name:
         return None

@@ -633,7 +633,7 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
         if deep:
             from fats_news.discovery.articles import ArticleRequestBudget
             client.article_request_budget=ArticleRequestBudget(160)
-        home = await discover_homepage(client,target)
+        home = await discover_homepage(client,target,feed_directory_limit=64 if deep else 32)
         policy = home.policy
         root = policy.root_url
         zone,calendar = select_publication_settings(root,target)
@@ -672,7 +672,7 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
             first=SourceDiscovery()
             if candidates and not client.resource_limited:
                 first=await discover_sources(client,candidates,policy,hours=hours,now=now,
-                    max_sources=min(36 if deep else 24,budget["max_source_documents"]),follow_indexes=True,
+                    max_sources=min(min(64,max(36,len(home.feed_urls)+8)) if deep else 24,budget["max_source_documents"]),follow_indexes=True,
                     prefer_wordpress=True,reserve_recovery=not deep,preferred_root_urls=set(preferred),
                     verify_structured_unknown=deep)
             second=SourceDiscovery()
