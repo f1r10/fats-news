@@ -316,6 +316,7 @@ class NewsEngine:
             html_listing_urls=set(early_listings),
             early_listing_urls=set(early_listings),
             preferred_root_urls=set(hints),
+            reserve_recovery=prefer_wordpress,
         )
 
         result.errors = list(
@@ -1200,7 +1201,8 @@ class NewsEngine:
             report.incomplete = True
         elif policy.federation_failed:
             report.status = "authorized_source_unavailable"
-        elif not policy.allowed:
+        elif not policy.allowed or (not report.confirmed and not discovery.observations
+                and "homepage blocked by robots.txt" in error_text):
             report.status = "robots_unavailable_or_restricted"
         elif "dns" in error_text or "connecterror" in error_text:
             report.status = "dns_or_connection_failure"

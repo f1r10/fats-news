@@ -241,3 +241,60 @@ async def test_exact_xinhua_mapping_preserves_unknown_and_verifies_article():
     assert len(result.articles) == 1
     assert result.articles[0].published_at == datetime(2026, 12, 6, 15, tzinfo=timezone.utc)
     assert any('snapshot coverage is provisional' in msg for msg in result.errors)
+
+
+@pytest.mark.asyncio
+async def test_dated_catalog_cohort_defers_unneeded_inventory(tmp_path, monkeypatch):
+    import httpx
+    from fats_news.engine import NewsEngine
+    from fats_news.brain.store import BrainStore
+    from tools.build_publisher_catalog import atomic_json
+    root = 'https://publisher.example.com/'
+    feed = root + 'rss.xml'
+    index = root + 'sitemap.xml'
+    catalog = tmp_path/'catalog.json'
+    atomic_json(catalog, {'schema_version': 1, 'sites': {root: {'sources': [feed]}}})
+    monkeypatch.setenv('FAST_NEWS_PUBLISHER_CATALOG', str(catalog))
+    calls = []
+
+    def handler(req):
+        calls.append(str(req.url))
+        if req.url.path == '/robots.txt':
+            return httpx.Response(200, text=f'User-agent: *\nAllow: /\nSitemap: {index}\n')
+        if req.url.path == '/':
+            return httpx.Response(200, text='<html><body>News</body></html>')
+        if str(req.url) == feed:
+            rows = ''.join(f'<item><title>News {i}</title><link>{root}news/{i}</link><pubDate>{date}</pubDate></item>'
+                           for i, date in enumerate(('Sun, 06 Dec 2026 15:00:00 GMT', 'Fri, 04 Dec 2026 15:00:00 GMT')))
+            return httpx.Response(200, text='<rss><channel>'+rows+'</channel></rss>')
+        if str(req.url) == index:
+            return httpx.Response(200, text='<sitemapindex>'+''.join(
+                f'<sitemap><loc>{root}archive-{i}.xml</loc></sitemap>' for i in range(20))+'</sitemapindex>')
+        return httpx.Response(200, text='<urlset/>')
+
+    engine = NewsEngine(brain=BrainStore(tmp_path/'brain.sqlite3'), transport=httpx.MockTransport(handler),
+                        max_source_documents=12)
+    result = await engine.scan(root, now=datetime(2026, 12, 6, 16, tzinfo=timezone.utc))
+    assert {a.url for a in result.report.confirmed} == {root+'news/0'}
+    assert not any('/archive-' in url for url in calls)
+    assert result.report.incomplete and result.report.coverage_status == 'unverified'
+    assert result.brain_saved
+    assert any('Dated catalog cohort' in msg for msg in result.report.errors)
+
+
+@pytest.mark.asyncio
+async def test_robots_blocked_homepage_not_reported_as_parser_failure(tmp_path):
+    import httpx
+    from fats_news.engine import NewsEngine
+    from fats_news.brain.store import BrainStore
+    root = 'https://publisher.example.com/'
+    calls = []
+    def handler(req):
+        calls.append(str(req.url))
+        assert req.url.path == '/robots.txt'
+        return httpx.Response(200, text='User-agent: *\nDisallow: /\n')
+    engine = NewsEngine(brain=BrainStore(tmp_path/'brain.sqlite3'), transport=httpx.MockTransport(handler))
+    result = await engine.scan(root, now=datetime(2026,12,6,16,tzinfo=timezone.utc))
+    assert result.report.status == 'robots_unavailable_or_restricted'
+    assert result.report.incomplete and not result.report.confirmed
+    assert len(calls) == 1

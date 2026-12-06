@@ -778,6 +778,7 @@ async def discover_sources(
     expand_inventory_urls: tuple[str, ...] = (),
     early_listing_urls: set[str] | None = None,
     preferred_root_urls: set[str] | None = None,
+    reserve_recovery: bool = False,
 ) -> SourceDiscovery:
 
     if hours <= 0:
@@ -974,6 +975,10 @@ async def discover_sources(
             policy.root_url,
         )
 
+    # Leave shared capacity for later article verification and browser
+    # recovery. Only optimized cold discovery opts into this soft cap.
+    recovery_ceiling = client.source_documents + max(1, int(
+        (client.max_source_documents - client.source_documents) * .65))
     live_extension = 0
     live_reserve = int(os.getenv("FAST_NEWS_LIVE_SIBLING_RESERVE", "12"))
     if not 0 <= live_reserve <= 24:
@@ -1025,6 +1030,29 @@ async def discover_sources(
         if client.rate_limited(policy.root_url):
             result.errors.append("Host rate limited; source expansion stopped")
             break
+
+        if reserve_recovery and prefer_wordpress and follow_indexes:
+            cutoff = checked_at - timedelta(hours=hours)
+            observed = {obs.url: obs for obs in result.observations}
+            # A fully dated catalog feed/news-sitemap cohort covering the
+            # time boundary is sufficient for an explicitly provisional
+            # first pass. Do not treat omitted editions as covered.
+            direct_kinds = {SourceKind.RSS, SourceKind.ATOM, SourceKind.NEWS_SITEMAP}
+            cohort = [observed.get(url) for url in preferred_roots]
+            if (cohort and not early_html and not policy.authorized_source_roots
+                    and not result.pagination_incomplete
+                    and not any(depths.get(url, 0) > 0 for url in queue)
+                    and all(obs is not None and obs.success and obs.kind in direct_kinds
+                            and obs.articles_found > 0 and obs.articles_found == obs.dated_articles
+                            for obs in cohort)
+                    and any(obs.recent_articles and obs.oldest_published_at is not None
+                            and obs.oldest_published_at < cutoff for obs in cohort)):
+                result.errors.append("Dated catalog cohort spans the requested window; remaining inventory deferred, coverage is provisional")
+                break
+            if (client.source_documents >= recovery_ceiling
+                    and not any(url in root_candidates or depths.get(url, 0) > 0 for url in queue)):
+                result.errors.append("Discovery soft budget reached; capacity reserved for recovery; coverage is provisional")
+                break
 
         if prefer_wordpress and follow_indexes:
 
