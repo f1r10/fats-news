@@ -161,7 +161,7 @@ def resolve_publication(value, url):
     return parse_publication_date(first)
 
 
-def date_values(container):
+def date_values(container, *, article_url=None):
 
     values = []
 
@@ -189,18 +189,26 @@ def date_values(container):
         if "dateModified" in properties:
             continue
 
-        if not (
-            "datePublished" in properties
-            or node.tag == "time"
-            or classes & {"date", "published", "pubdate", "tarix"}
-        ):
-            continue
-
         raw = (
             node.get("datetime")
             or node.get("content")
             or " ".join(node.text_content().split())
         )
+        # Recognize explicit publication labels only in bounded date text.
+        # Almamlaka distinguishes its article creation and update timestamps;
+        # that creation label is not generalized to other publishers.
+        host = (urlsplit(article_url).hostname or "").removeprefix("www.") if article_url else ""
+        label = re.match(r"^(?:تاريخ النشر|publish date|publication date)\s*:\s*", raw, re.I) if len(raw) <= 160 else None
+        if label is None and host == "almamlakatv.com" and len(raw) <= 160:
+            label = re.match(r"^تاريخ الإنشاء\s*:?\s*", raw)
+        if label:
+            raw = raw[label.end():].strip()
+        elif not (
+            "datePublished" in properties
+            or node.tag == "time"
+            or classes & {"date", "published", "pubdate", "tarix"}
+        ):
+            continue
 
         if (
             local_timestamp(raw) is not None
@@ -214,7 +222,7 @@ def date_values(container):
     return list(dict.fromkeys(values))
 
 
-def visible_article_dates(document):
+def visible_article_dates(document, url=None):
 
     values = []
 
@@ -245,7 +253,7 @@ def visible_article_dates(document):
         )) != 1:
             continue
 
-        values.extend(date_values(parent))
+        values.extend(date_values(parent, article_url=url))
 
     return list(dict.fromkeys(values))
 

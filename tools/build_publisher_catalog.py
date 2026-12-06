@@ -34,6 +34,21 @@ INPUTS = {
         'a9d078f8967511880d9f4f91daf1928255e70a29',
     ),
 }
+# Reviewed public publisher listings, not authorization or coverage proof.
+# Source: publisher pages examined on 2026-12-06. Only apply when importing
+# the corresponding authoritative profile. Preserve exact origins.
+REVIEWED_LISTINGS = {
+    'https://www.masrawy.com/': (
+        'https://www.masrawy.com/Today',
+        'https://www.masrawy.com/channel/news',
+    ),
+    'https://al-sharq.com/': (
+        'https://al-sharq.com/category/latestNews/1',
+    ),
+    'https://alanbatnews.net/': (
+        'https://alanbatnews.net/',
+    ),
+}
 MAX_INPUT_BYTES = 16 * 1024 * 1024
 NON_PUBLISHER_HOSTS = {'news.google.com', 'news.yahoo.com', 'uk.news.yahoo.com', 'youtube.com', 'medium.com', 'feedburner.com'}
 PRIORITY = (
@@ -252,7 +267,8 @@ class CatalogBuilder:
                         general = {'news', 'latest', 'latest-news', 'short_news',
                                    'all-news', 'butun-xeberler', 'son-xeberler'}
                         ancillary = {'privacy-policy', 'follow-us', 'live-tv', 'weather',
-                                     'contact', 'contact-us', 'about-us', 'tag', 'tags'}
+                                     'contact', 'contact-us', 'about-us', 'tag', 'tags',
+                                     'currency', 'prayer-times', 'privacy', 'calculator'}
                         # Prefer scoped news indexes (e.g. /az/latest-news)
                         # to navigation, weather and video directories.
                         same_scope = bool(scope and (path == scope or path.startswith(scope + '/')))
@@ -267,6 +283,13 @@ class CatalogBuilder:
                             priority = 2
                         return priority, not same_scope
                     listings.sort(key=listing_rank)
+                    try:
+                        reviewed = REVIEWED_LISTINGS.get(canonical_root(public_url(profile.get('base_url'))), ())
+                    except (ValueError, UnicodeError):
+                        reviewed = ()
+                    if reviewed:
+                        self.add(profile.get('base_url'), provenance='reviewed-public-listing',
+                                 listings=reviewed)
                     self.add(profile.get('base_url'), sources, 'local-news-gatherer-profile',
                              listings=listings)
                 except (ValueError, KeyError, TypeError, UnicodeError):

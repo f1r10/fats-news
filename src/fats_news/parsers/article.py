@@ -376,7 +376,7 @@ def parse_article_html(
 
     if not dates:
 
-        for raw in visible_article_dates(document):
+        for raw in visible_article_dates(document, url):
 
             published = publication(raw)
 
