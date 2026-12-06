@@ -69,6 +69,9 @@ def build_parser():
         help="Do not update Brain",
     )
 
+    parser.add_argument("--learned-only",action="store_true",
+        help="Require a saved SITE-LEARN strategy; do not attempt bounded ordinary recovery")
+
     parser.add_argument(
         "--brain-stats",
 
@@ -397,7 +400,20 @@ def main():
         result.reasons.append("trained_window:"+str(profile.learned_window_hours))
         result.reasons.append("training_status:"+proof["status"])
     elif study:
-        result=unavailable_result(args.url,args.hours,study)
+        from fats_news.brain.site_learning import safe_unlearned_fallback
+        if not args.learned_only and safe_unlearned_fallback(study,args.hours):
+            # One bounded ordinary engine attempt, not a full deep study or
+            # automatic browser cascade. Preserve the SITE-LEARN database.
+            caps=dict(max_requests=80,max_total_bytes=32*1024*1024,max_elapsed_seconds=20,max_source_documents=40)
+            recovery_limits={k:min(v,caps[k]) for k,v in limits.items()}
+            try:
+                result=asyncio.run(NewsEngine(**recovery_limits).scan(args.url,hours=args.hours,no_learn=args.no_learn))
+            except (ValueError,OSError) as exc:
+                parser.error(str(exc))
+            result.reasons.append("bounded_unlearned_fallback")
+            result.report.errors.append("No compatible SITE-LEARN plan; performed one bounded ordinary discovery attempt.")
+        else:
+            result=unavailable_result(args.url,args.hours,study)
     elif args.index_only:
         index = asyncio.run(lookup_index(args.url, args.hours, max_requests=args.max_requests,
             max_total_bytes=args.max_bytes, max_elapsed_seconds=args.max_seconds))

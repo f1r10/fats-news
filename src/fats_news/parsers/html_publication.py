@@ -3,6 +3,7 @@ import os
 import re
 
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 from persiantools.jdatetime import JalaliDate
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -24,6 +25,13 @@ MONTHS = dict(zip(
     "сентября октября ноября декабря".split(),
     range(1, 13),
 ))
+
+
+ARABIC_MONTHS = dict(zip(
+    "يناير فبراير مارس أبريل مايو يونيو يوليو أغسطس سبتمبر أكتوبر نوفمبر ديسمبر".split(),
+    range(1,13),
+))
+ARABIC_MONTHS.update({"ابريل":4,"اغسطس":8,"اكتوبر":10})
 
 
 def local_timestamp(value, *, calendar=None):
@@ -100,6 +108,32 @@ def local_timestamp(value, *, calendar=None):
     display = parse_display_timestamp(value)
     if display is not None and display.tzinfo is None:
         return display
+
+    # Observed public Masrawy article display: 02:47 م الأحد 06 ديسمبر 2026.
+    # The local clock is parsed independently of timezone authorization.
+    named_arabic = re.fullmatch(
+        r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([صم])\s+"
+        r"(?:(?:السبت|الأحد|الاحد|الاثنين|الإثنين|الثلاثاء|الأربعاء|الاربعاء|الخميس|الجمعة)\s+)?"
+        r"(\d{1,2})\s+([^\s]+)\s+(20\d{2})",value)
+    if named_arabic:
+        hour,minute,second,marker,day,month,year=named_arabic.groups()
+        if month in ARABIC_MONTHS and 1<=int(hour)<=12:
+            try:
+                return datetime(int(year),ARABIC_MONTHS[month],int(day),
+                    int(hour)%12+(12 if marker=="م" else 0),int(minute),int(second or 0))
+            except ValueError:
+                return None
+    # An RFC-style feed may omit the offset. Parse the clock only;
+    # resolve_publication still requires explicit publisher configuration.
+    if re.fullmatch(r"(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?\s+)?\d{1,2}\s+"
+                    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
+                    r"(?:19|20)\d{2}\s+\d{2}:\d{2}(?::\d{2})?",value,re.I):
+        try:
+            parsed=parsedate_to_datetime(value)
+            if parsed.tzinfo is None:
+                return parsed
+        except (ValueError,TypeError,OverflowError):
+            pass
 
     numeric = re.fullmatch(
         r"(\d{4})[./-](\d{1,2})[./-](\d{1,2})"

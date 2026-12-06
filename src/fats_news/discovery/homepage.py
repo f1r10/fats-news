@@ -385,12 +385,18 @@ def advertised_wordpress_posts(api_root):
     return parsed._replace(path=path, query=urlencode(route), fragment="").geturl()
 
 
+def explicit_feed_path(url):
+    """Recognize advertised category feeds, never generate endpoint URLs."""
+    path=urlsplit(url).path.lower()
+    return bool(re.match(r"^/(?:rss/feed|rssfeed|atom/feed)/[^/]+(?:/|$)",path))
+
+
 def is_feed_endpoint(element, url):
     path = urlsplit(url).path.lower().rstrip("/")
     tokens = set(re.split(r"[/_.-]+", path))
     media = element.get("type", "").lower().split(";", 1)[0].strip()
     query = parse_qs(urlsplit(url).query)
-    return (media in FEED_TYPES or path.endswith((".rss", ".atom"))
+    return (media in FEED_TYPES or explicit_feed_path(url) or path.endswith((".rss", ".atom"))
             or path.rsplit("/", 1)[-1] == "rss.php"
             or (query.get("feed") in (["rss"], ["rss2"], ["atom"]))
             or (query.get("do") == ["rss"] and path.rsplit("/", 1)[-1] in ("", "index.php"))
@@ -407,7 +413,8 @@ def is_feed_directory(element, url, root):
     # Require a visible publisher link with explicit directory evidence.
     return (leaf in {"rss.html", "feeds.html", "rss-feeds", "feed-directory", "rss-directory"}
             or (leaf in {"rss", "feeds", "feed"}
-                and (path.count("/") > 1 or label in {"rss feeds", "rss directory", "feed directory", "all feeds"})))
+                and (path.count("/") > 1 or label in {"rss", "rss feeds", "rss directory", "feed directory", "all feeds","خدمة rss","خدمة rss للمعلومات"}
+                     or leaf=="rss" and element.tag=="a")))
 
 
 async def discover_feed_directories(client, result, urls):
@@ -431,8 +438,18 @@ async def discover_feed_directories(client, result, urls):
             document = html.fromstring(response.content, parser=html.HTMLParser(no_network=True, recover=True))
             found = []
             had_explicit_sources = bool([u for u in result.feed_urls if u != url] or result.sitemap_urls)
-            for element in document.xpath("//link[@href] | //a[@href]"):
-                endpoint = normalize_url(element.get("href"), response.url)
+            # A directory can expose a literal feed URL on a control rather
+            # than a clickable anchor. Accept only recognized feed paths
+            # from data attributes; do not execute script or infer IDs.
+            elements=[(e,e.get("href")) for e in document.xpath("//link[@href] | //a[@href]")]
+            for element in document.xpath("//*[@data-url or @data-href or @data-feed or @data-rss or @value]")[:1000]:
+                for attr in ("data-url","data-href","data-feed","data-rss","value"):
+                    raw=element.get(attr)
+                    endpoint=normalize_url(raw,response.url)
+                    if endpoint and explicit_feed_path(endpoint):
+                        elements.append((element,raw))
+            for element,raw in elements:
+                endpoint = normalize_url(raw, response.url)
                 if not endpoint or endpoint in (url, response.url):
                     continue
                 parsed = urlsplit(endpoint)
@@ -818,5 +835,14 @@ async def discover_homepage(
                 continue
             return alternative
 
+    # A reviewed category feed returned ten actual article URLs in the
+    # operator's beta log. Treat it only as a same-origin source hint,
+    # never as a complete source or proof of publication dates.
+    reviewed={"https://www.masrawy.com/":(
+        "https://www.masrawy.com/rss/feed/35/%D8%A3%D8%AE%D8%A8%D8%A7%D8%B1%20%D9%85%D8%B5%D8%B1-%D8%B3%D9%8A%D8%A7%D8%B3%D8%A9",)}
+    for endpoint in reviewed.get(result.policy.root_url,()):
+        if result.policy.permits(endpoint):
+            result.feed_urls=unique_urls(result.feed_urls+[endpoint])
+            result.candidate_urls=unique_urls(result.candidate_urls+[endpoint])
     await discover_feed_directories(client, result, directory_urls)
     return result

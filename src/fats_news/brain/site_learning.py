@@ -585,6 +585,31 @@ async def corroborate(discovery,client,policy,profile,hours,now,*,deep=False):
     discovery.errors.extend(errors)
 
 
+def date_diagnostics(discovery):
+    """Bounded raw date examples, not article contents or URL histories."""
+    from collections import Counter
+    output=[]
+    for observation in discovery.observations:
+        rows=discovery.source_articles.get(observation.url,())
+        missing=[a for a in rows if a.published_at is None and not a.metadata.get("publication_conflict")]
+        if not missing:
+            continue
+        examples=[]
+        fields=Counter()
+        for a in missing:
+            field=a.metadata.get("publication_field") or a.discovery_method or "unknown"
+            fields[str(field)[:100]]+=1
+            raw=a.metadata.get("publication_raw") or a.metadata.get("feed_date_raw") or []
+            if isinstance(raw,str):
+                raw=[raw]
+            for value in raw if isinstance(raw,(list,tuple)) else ():
+                if isinstance(value,str) and len(value)<=160 and value not in examples and len(examples)<5:
+                    examples.append(value)
+        output.append({"source":observation.url,"undated":len(missing),
+                       "fields":dict(fields.most_common(8)),"raw_date_examples":examples})
+    return output[:24]
+
+
 def trace(discovery):
     return [{"url":o.url,"final_url":o.final_url,"kind":o.kind.value,
              "parser_id":o.parser_id,"success":o.success,"http_status":o.http_status,
@@ -648,7 +673,8 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
             if candidates and not client.resource_limited:
                 first=await discover_sources(client,candidates,policy,hours=hours,now=now,
                     max_sources=min(36 if deep else 24,budget["max_source_documents"]),follow_indexes=True,
-                    prefer_wordpress=True,reserve_recovery=not deep,preferred_root_urls=set(preferred))
+                    prefer_wordpress=True,reserve_recovery=not deep,preferred_root_urls=set(preferred),
+                    verify_structured_unknown=deep)
             second=SourceDiscovery()
             if not deep and structured_boundary(first,hours,now) and not first.pagination_incomplete:
                 # Deliberately incomplete reference. The operator must opt
@@ -883,6 +909,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
                                 "dated":o.dated_articles,"recent":o.recent_articles,
                                 "ms":round(o.duration_ms,2),"http_status":o.http_status}
                                for o in reference.observations if stable_root(o.url)][:120],
+              "date_diagnostics":date_diagnostics(reference),
               "source_failures":sum(not o.success for o in reference.observations),
               "failure_status_counts":{str(code):sum(not o.success and o.http_status==code for o in reference.observations)
                 for code in sorted({o.http_status for o in reference.observations if not o.success and o.http_status is not None})}}
@@ -1148,6 +1175,25 @@ def lookup_legacy_replay(target,hours,study,*,brain_path=None):
     return profile,{"status":"legacy_brain_partial","coverage":"unverified"}
 
 
+def safe_unlearned_fallback(study,hours):
+    """A failed learning run must not disable ordinary discovery forever.
+
+    Only known non-access/non-resource outcomes qualify. Do not retry an
+    explicitly restricted or interrupted study through a different route.
+    """
+    if not study or study.get("restricted"):
+        return False
+    terminal={"previous_stage_stopped","learned_access_restricted","learned_source_policy_changed",
+              "learned_configuration_changed","learned_resource_limit","optimization_stopped"}
+    rows=study.get("windows",())
+    if any(w.get("status") in terminal for w in rows):
+        return False
+    eligible={"no_verified_recent_source","observed_recall_below_threshold",
+              "activation_requirements_not_met","learned_plan_needs_revalidation",
+              "dynamic_archive_requires_adapter","learned_archive_resolution_failed","partial_saved"}
+    return bool(rows) and all(w.get("activated") or w.get("status") in eligible for w in rows)
+
+
 def unavailable_result(target,hours,study,now=None):
     report=DiscoveryReport(target_origin(target),clock(now),hours,mode=ScanMode.RECOVERY,
         status="site_learning_required",incomplete=True,
@@ -1214,7 +1260,7 @@ async def batch_sites(targets,windows,*,workers=3,refresh=False,path=None,deep=F
 def compact_batch(evidence):
     return {**{k:v for k,v in evidence.items() if k!="results"},
         "results":[{"origin":r["origin"],**({"error":r["error"]} if "error" in r else {}),
-            **{k:r[k] for k in ("restricted","reference_warnings","source_failures","failure_status_counts") if k in r},
+            **{k:r[k] for k in ("restricted","reference_warnings","source_failures","failure_status_counts","date_diagnostics") if k in r},
             "windows":[{k:v for k,v in w.items() if k in {
                 "hours","status","healthy","activated","partial","partial_saved","confirmed",
                 "reference_count","replay_count","observed_recall","date_conflicts",

@@ -857,3 +857,43 @@ def test_conflict_diagnostics_preserves_signed_subsecond_offsets():
     result=conflict_diagnostics(SourceDiscovery(articles=merge_articles(rows)),24,NOW)
     assert result["timestamp_difference_microseconds"]=={"123000":1}
     assert result["field_pair_offsets"]==[{"from":"jsonld:datePublished","to":"pubDate","difference_microseconds":-123000,"articles":1}]
+
+
+def test_unlearned_fallback_never_retries_access_or_resource_stops():
+    from fats_news.brain.site_learning import safe_unlearned_fallback
+    assert safe_unlearned_fallback({"restricted":False,"windows":[{"hours":24,"status":"no_verified_recent_source"}]},24)
+    for status in ("previous_stage_stopped","learned_resource_limit","learned_access_restricted","learned_source_policy_changed"):
+        assert not safe_unlearned_fallback({"restricted":False,"windows":[{"hours":24,"status":status}]},24)
+    assert not safe_unlearned_fallback({"restricted":True,"windows":[{"hours":24,"status":"no_verified_recent_source"}]},24)
+
+
+@pytest.mark.asyncio
+async def test_deep_learning_verifies_undated_feed_items_before_html(tmp_path,monkeypatch):
+    from fats_news.brain.site_learning import explore,confirmed_map
+    monkeypatch.setenv("FAST_NEWS_PUBLISHER_CATALOG",str(tmp_path/"missing.json"))
+    calls=[]
+    def handler(req):
+        url=str(req.url)
+        calls.append(url)
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if url==ROOT:
+            return httpx.Response(200,text='<html><head><link rel="alternate" type="application/rss+xml" href="/rss.xml"></head></html>')
+        if url==FEED:
+            return httpx.Response(200,text='<rss><channel><item><title>Undated story</title><link>'+ROOT+'news/recent</link></item></channel></rss>')
+        if url==ROOT+"news/recent":
+            return httpx.Response(200,text='<html><head><meta property="article:published_time" content="2026-12-06T16:30:00Z"></head><h1>Undated story</h1></html>')
+        return httpx.Response(404)
+    result,_,_,_,_,restricted=await explore(ROOT,24,NOW,deep=True,transport=httpx.MockTransport(handler))
+    assert not restricted
+    assert ROOT+"news/recent" in confirmed_map(result,24,NOW)
+    assert calls.count(ROOT+"news/recent")==1
+
+
+def test_date_diagnostics_keeps_raw_clock_without_article_url():
+    from fats_news.brain.site_learning import date_diagnostics
+    from fats_news.discovery.sources import SourceDiscovery,SourceObservation
+    from fats_news.core.models import Article,SourceKind
+    article=Article(ROOT+"news/private-example",metadata={"publication_raw":"Sun, 06 Dec 2026 14:47:00","publication_field":"pubDate"})
+    result=date_diagnostics(SourceDiscovery(source_articles={FEED:[article]},observations=[SourceObservation(url=FEED,kind=SourceKind.RSS)]))
+    assert result==[{"source":FEED,"undated":1,"fields":{"pubDate":1},"raw_date_examples":["Sun, 06 Dec 2026 14:47:00"]}]

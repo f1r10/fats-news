@@ -784,6 +784,7 @@ async def discover_sources(
     reserve_recovery: bool = False,
     reuse_known_dates: bool = False,
     known_articles=(),
+    verify_structured_unknown: bool = False,
 ) -> SourceDiscovery:
 
     if hours <= 0:
@@ -1421,7 +1422,7 @@ async def discover_sources(
                 document.articles
             )
 
-            if (reserve_recovery and prefer_wordpress and follow_indexes) or not follow_indexes:
+            if verify_structured_unknown or (reserve_recovery and prefer_wordpress and follow_indexes) or not follow_indexes:
                 # A news sitemap or feed explicitly advertises articles.
                 # Ordinary maps qualify only as live scheduling candidates,
                 # never as evidence of publication time.
@@ -1440,7 +1441,7 @@ async def discover_sources(
                     or recent_query or (part is not None and part[1] <= checked_at and part[2] > window_start))
                 structured = document.kind in {SourceKind.NEWS_SITEMAP, SourceKind.RSS, SourceKind.ATOM, SourceKind.JSON_API}
                 if ((structured and any(a.published_at is None for a in document.articles))
-                        or (document.kind == SourceKind.URL_SITEMAP and live_map and document.links)):
+                        or (not verify_structured_unknown and document.kind == SourceKind.URL_SITEMAP and live_map and document.links)):
                     from dataclasses import replace
                     # Feed pagination/navigation URLs must not become
                     # article candidates. Ordinary sitemap links are allowed.
