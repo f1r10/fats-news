@@ -115,3 +115,27 @@ async def test_large_undated_sitemap_family_bounded_only_in_optimized_scan(optim
     assert result.truncated is optimized
     if optimized:
         assert any('sampled undated sitemap siblings' in error for error in result.errors)
+
+
+@pytest.mark.asyncio
+async def test_sampling_preserves_fresh_query_sitemap_children():
+    index = ROOT + 'sitemap.xml'
+    children = [index + '?page=' + str(i) for i in range(1, 21)]
+    fresh = children[-1]
+    calls = []
+
+    def handler(request):
+        url = str(request.url)
+        calls.append(url)
+        if url == index:
+            return httpx.Response(200, text='<sitemapindex>' + ''.join(
+                f'<sitemap><loc>{u}</loc>' + ('<lastmod>2026-12-04T19:00:00Z</lastmod>' if u == fresh else '')
+                + '</sitemap>' for u in children) + '</sitemapindex>')
+        return httpx.Response(200, text=f'<urlset><url><loc>{ROOT}archive/story</loc></url></urlset>')
+
+    async with HTTPClient(transport=httpx.MockTransport(handler)) as client:
+        result = await discover_sources(client, [index], AccessPolicy(ROOT, allowed=True),
+                                        now=NOW, max_sources=30, prefer_wordpress=True)
+    assert fresh in calls
+    assert result.truncated
+    assert len(calls) < 21

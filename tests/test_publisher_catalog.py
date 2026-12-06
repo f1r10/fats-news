@@ -326,3 +326,18 @@ async def test_undated_news_sitemap_recovery_uses_article_publication(tmp_path, 
     assert {a.url for a in result.report.confirmed} == {article}
     assert result.report.coverage_status == 'unverified'
     assert any(a.url == unknown and a.published_at is None for a in result.report.articles)
+
+
+def test_scoped_news_listing_beats_navigation(tmp_path):
+    path = tmp_path / 'archive.zip'
+    with ZipFile(path, 'w') as archive:
+        archive.writestr('profiles/site.json', json.dumps({'base_url': ROOT+'az', 'strategies': {
+            'new': [{'type': 'listing_poll', 'urls': [ROOT+'fa', ROOT+'az',
+                ROOT+'en', ROOT+'fa/live-tv', ROOT+'fa/latest-news',
+                ROOT+'az/live-tv', ROOT+'az/latest-news', ROOT+'en/latest-news']}],
+        }}))
+    b = CatalogBuilder()
+    b.news_gatherer(path)
+    assert b.build(1)['sites'][ROOT]['listing_sources'] == [
+        ROOT+'az/latest-news', ROOT+'fa/latest-news', ROOT+'en/latest-news', ROOT+'az',
+    ]

@@ -244,12 +244,27 @@ class CatalogBuilder:
                                     self.skipped += 1
                     # Preserve general news indexes and the homepage ahead
                     # of narrower sections when a profile exceeds the cap.
+                    scope = urlsplit(profile.get('base_url') or '').path.strip('/').lower()
                     def listing_rank(url):
-                        path = urlsplit(url).path.strip('/').lower()
-                        if path in ('news', 'latest', 'latest-news', 'short_news',
-                                    'all-news', 'butun-xeberler', 'son-xeberler'):
-                            return 0
-                        return 1 if not path and not urlsplit(url).query else 2
+                        parsed = urlsplit(url)
+                        path = parsed.path.strip('/').lower()
+                        parts = path.split('/') if path else []
+                        general = {'news', 'latest', 'latest-news', 'short_news',
+                                   'all-news', 'butun-xeberler', 'son-xeberler'}
+                        ancillary = {'privacy-policy', 'follow-us', 'live-tv', 'weather',
+                                     'contact', 'contact-us', 'about-us', 'tag', 'tags'}
+                        # Prefer scoped news indexes (e.g. /az/latest-news)
+                        # to navigation, weather and video directories.
+                        same_scope = bool(scope and (path == scope or path.startswith(scope + '/')))
+                        if parts and parts[-1] in general:
+                            priority = 0
+                        elif not parsed.query and (not path or path == scope):
+                            priority = 1
+                        elif any(part in ancillary for part in parts):
+                            priority = 3
+                        else:
+                            priority = 2
+                        return priority, not same_scope
                     listings.sort(key=listing_rank)
                     self.add(profile.get('base_url'), sources, 'local-news-gatherer-profile',
                              listings=listings)

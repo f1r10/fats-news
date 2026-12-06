@@ -896,8 +896,10 @@ async def discover_sources(
             partition = archive_partition(url)
             if partition is not None:
                 partition_keys[url] = partition
-                if lastmod is not None and lastmod >= checked_at - timedelta(hours=hours, days=1):
-                    fresh_partitions.add(url)
+            # Fresh lastmod evidence also protects numbered/query-based
+            # children without a date-shaped path.
+            if lastmod is not None and checked_at - timedelta(hours=hours, days=1) <= lastmod <= checked_at:
+                fresh_partitions.add(url)
 
         priority = source_priority(
             url,
