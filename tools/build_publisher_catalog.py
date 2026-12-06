@@ -256,7 +256,8 @@ class CatalogBuilder:
                         # Prefer scoped news indexes (e.g. /az/latest-news)
                         # to navigation, weather and video directories.
                         same_scope = bool(scope and (path == scope or path.startswith(scope + '/')))
-                        if parts and parts[-1] in general:
+                        language_prefix = len(parts) == 2 and parts[0].isascii() and parts[0].isalpha() and 2 <= len(parts[0]) <= 3
+                        if parts and parts[-1] in general and (len(parts) == 1 or same_scope or language_prefix):
                             priority = 0
                         elif not parsed.query and (not path or path == scope):
                             priority = 1
