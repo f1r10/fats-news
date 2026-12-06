@@ -138,12 +138,36 @@ def extract_html_links(
     return sorted(result, key=lambda url: (-result[url], dom_rank[url], url))
 
 
+def has_repeated_headline_links(body, base_url):
+    """Distinguish an explicit listing with misleading og:type metadata.
+
+    Require distinct same-site headline links in the main document, not
+    arbitrary nav links. This is scheduling evidence, not article identity.
+    """
+    try:
+        document = html_document(body)
+    except (ValueError, TypeError):
+        return False
+    urls = set()
+    for element in document.xpath("//h2//a[@href] | //h3//a[@href] | //h4//a[@href] | //a[@href][.//h2 or .//h3 or .//h4]"):
+        if element.xpath("ancestor::nav | ancestor::aside | ancestor::footer | ancestor::header"):
+            continue
+        url = normalize_candidate(element.get("href"), base_url)
+        if url and url != base_url and is_candidate(url, base_url) and len(" ".join(element.text_content().split())) >= 12:
+            urls.add(url)
+            if len(urls) >= 3:
+                return True
+    return False
+
+
 def rank_candidates(
     urls,
     profile: SiteProfile,
     *,
     lastmods=None,
     limit=40,
+    checked_at=None,
+    hours=24,
 ) -> list[str]:
     """
     Rank article candidates using learned URL patterns.
@@ -189,6 +213,31 @@ def rank_candidates(
             timezone.utc
         ).timestamp()
 
+    def path_recency(url):
+        # Dates embedded in URLs are ONLY candidate ranking signals.
+        # Prioritize the requested period; never remove a URL or certify
+        # its publication using its path.
+        if checked_at is None or checked_at.utcoffset() is None:
+            return 0
+        import re
+        from datetime import date, timedelta
+        path = urlsplit(url).path
+        matches = list(re.finditer(r"(?<![0-9])((?:19|20)[0-9]{2})/([0-9]{1,2})/([0-9]{1,2})(?![0-9])", path))
+        reverse = list(re.finditer(r"/([0-9]{1,2})/([0-9]{1,2})/((?:19|20)[0-9]{2})(?:/|$)", path))
+        if len(matches) + len(reverse) != 1:
+            return 0
+        try:
+            if matches:
+                year, month, day = map(int, matches[0].groups())
+            else:
+                day, month, year = map(int, reverse[0].groups())
+            stamp = date(year, month, day)
+        except ValueError:
+            return 0
+        today = checked_at.date()
+        earliest = (checked_at - timedelta(hours=hours)).date() - timedelta(days=1)
+        return 1 if earliest <= stamp <= today + timedelta(days=1) else -1
+
     scored = [
         (
             url,
@@ -200,6 +249,7 @@ def rank_candidates(
 
             modification_time(url),
             candidates[url],
+            path_recency(url),
         )
 
         for url in candidates
@@ -208,13 +258,13 @@ def rank_candidates(
     matched = sorted(
         (item for item in scored if item[1] > 0),
 
-        key=lambda item: (-item[2], -item[1], item[3], item[0]),
+        key=lambda item: (-item[4], -item[2], -item[1], item[3], item[0]),
     )
 
     unmatched = sorted(
         (item for item in scored if item[1] == 0),
 
-        key=lambda item: (-item[2], item[3], item[0]),
+        key=lambda item: (-item[4], -item[2], item[3], item[0]),
     )
 
     def diversified(items, count):
@@ -265,7 +315,7 @@ def rank_candidates(
         selected.extend([item for item in matched if item[0] not in already][:remaining])
 
     return [
-        url for url, _, _, _ in selected
+        item[0] for item in selected
     ]
 
 

@@ -47,7 +47,7 @@ class ArticleRequestBudget:
     verified: dict[str, Article] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
-    async def reserve_ranked(self, urls, profile, lastmods, limit):
+    async def reserve_ranked(self, urls, profile, lastmods, limit, *, checked_at=None, hours=24):
         # Rank against the actual remaining budget, after removing reserved
         # URLs. Ranking against len(all_urls) silently disabled exploration.
         from fats_news.discovery.article_candidates import normalize_candidate
@@ -57,7 +57,7 @@ class ArticleRequestBudget:
                 return []
             candidates = rank_candidates(
                 (url for url in urls if normalize_candidate(url, profile.site_url) not in self.seen),
-                profile, lastmods=lastmods, limit=available)
+                profile, lastmods=lastmods, limit=available, checked_at=checked_at, hours=hours)
             self.seen.update(candidates)
             self.remaining -= len(candidates)
             return candidates
@@ -87,6 +87,8 @@ async def extract_articles(
     workers: int = 6,
     request_budget: ArticleRequestBudget | None = None,
     selected_order: bool = False,
+    checked_at=None,
+    hours=24,
 ) -> ArticleExtractionResult:
     """
     Verify a bounded number of article candidates.
@@ -115,9 +117,9 @@ async def extract_articles(
     if request_budget is not None and selected_order:
         candidates = await request_budget.reserve(allowed, max_candidates)
     elif request_budget is not None:
-        candidates = await request_budget.reserve_ranked(allowed, profile, lastmods, max_candidates)
+        candidates = await request_budget.reserve_ranked(allowed, profile, lastmods, max_candidates, checked_at=checked_at, hours=hours)
     else:
-        candidates = rank_candidates(allowed, profile, lastmods=lastmods, limit=max_candidates)
+        candidates = rank_candidates(allowed, profile, lastmods=lastmods, limit=max_candidates, checked_at=checked_at, hours=hours)
 
     result = ArticleExtractionResult()
 
@@ -290,7 +292,7 @@ async def extract_article_cohort(client, policy, cohort, budget, *, articles=(),
         pending = {u: None for raw in [a.url for a in doc.articles if a.published_at is None] + doc.links
                    if (u := normalize_candidate(raw, policy.root_url)) and u not in dated and policy.permits(u)}
         membership[observation.url] = pending
-        ranked = rank_candidates((u for u in pending if u not in budget.seen), baseline, lastmods=doc.lastmods, limit=slots)
+        ranked = rank_candidates((u for u in pending if u not in budget.seen), baseline, lastmods=doc.lastmods, limit=slots, checked_at=checked_at, hours=hours)
         queues.append(deque(ranked))
     selected = []
     seen = set(budget.seen)

@@ -63,3 +63,52 @@ def test_html_decoder_respects_declared_legacy_encoding():
     from fats_news.parsers.html_dom import html_document
     markup = '<html><head><meta charset="windows-1251"></head><body><h1>Новости</h1></body></html>'
     assert html_document(markup.encode('cp1251')).xpath('//h1')[0].text == 'Новости'
+
+
+def test_article_path_dates_only_prioritize_candidates():
+    from fats_news.brain.models import SiteProfile
+    from fats_news.discovery.article_candidates import rank_candidates
+    root = 'https://publisher.example/'
+    old = root + 'news/2022/07/11/1006/old-story'
+    fresh = root + 'news/2026/12/06/1234/new-story'
+    reverse = root + 'article/06/12/2026/new-story'
+    now = datetime(2026, 12, 6, 16, tzinfo=timezone.utc)
+    assert rank_candidates([old, fresh, reverse], SiteProfile(site_url=root),
+                           checked_at=now, limit=2) == [fresh, reverse]
+    # The URL cannot establish an article date.
+    assert parse_article_html(b'<html><head><meta property="og:type" content="article"></head><h1>News</h1></html>', fresh).published_at is None
+
+
+@pytest.mark.asyncio
+async def test_explicit_category_with_og_article_metadata_is_listing(tmp_path, monkeypatch):
+    import httpx
+    from fats_news.engine import NewsEngine
+    from fats_news.brain.store import BrainStore
+    from tools.build_publisher_catalog import atomic_json
+    root = 'https://publisher.example.com/'
+    listing = root + 'category'
+    catalog = tmp_path / 'catalog.json'
+    atomic_json(catalog, {'schema_version': 1, 'sites': {
+        root: {'sources': [], 'listing_sources': [listing]},
+    }})
+    monkeypatch.setenv('FAST_NEWS_PUBLISHER_CATALOG', str(catalog))
+    now = datetime(2026, 12, 6, 16, tzinfo=timezone.utc)
+
+    def handler(req):
+        if req.url.path == '/robots.txt':
+            return httpx.Response(200, text='User-agent: *\nAllow: /\n')
+        if req.url.path == '/':
+            return httpx.Response(200, text='<html><body>News</body></html>')
+        if str(req.url) == listing:
+            links = ''.join(f'<h2><a href="/news/story-{i}">Confirmed news story {i}</a></h2>' for i in range(3))
+            return httpx.Response(200, text='<html><head><meta property="og:type" content="article"></head><main>'+links+'</main></html>', headers={'content-type': 'text/html'})
+        if req.url.path.startswith('/news/'):
+            return httpx.Response(200, text='<html><head><meta property="og:type" content="article">'
+                '<meta property="article:published_time" content="2026-12-06T15:00:00Z">'
+                '</head><h1>Actual article</h1></html>')
+        return httpx.Response(404)
+
+    engine = NewsEngine(brain=BrainStore(tmp_path/'brain.sqlite3'), transport=httpx.MockTransport(handler))
+    result = await engine.scan(root, hours=24, now=now)
+    assert {a.url for a in result.report.confirmed} == {root+f'news/story-{i}' for i in range(3)}
+    assert result.report.coverage_status == 'unverified'

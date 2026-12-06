@@ -230,6 +230,7 @@ async def fetch_source(
     html_budget: int = 0,
     article_request_budget=None,
     defer_html: bool = False,
+    explicit_listing: bool = False,
 ) -> SourceFetch:
 
     started = time.perf_counter()
@@ -311,7 +312,14 @@ async def fetch_source(
 
                 listing_articles = parse_listing_html(response.content, response.url)
                 article_page = parse_article_html(response.content, response.url) if not listing_articles else None
-                if article_page is not None and article_page.url == response.url and response.url != policy.root_url:
+                from fats_news.discovery.article_candidates import has_repeated_headline_links
+                ambiguous_listing = (
+                    explicit_listing and article_page is not None
+                    and article_page.published_at is None
+                    and not article_page.metadata.get("publication_conflict")
+                    and has_repeated_headline_links(response.content, response.url)
+                )
+                if article_page is not None and article_page.url == response.url and response.url != policy.root_url and not ambiguous_listing:
                     # A leaf mistakenly selected as a listing must not become
                     # a reusable catalogue of unrelated recommendations.
                     document = ParsedDocument(articles=[article_page], kind=SourceKind.ARTICLE,
@@ -614,6 +622,8 @@ async def fetch_source(
                     lastmods=document.lastmods,
                     max_candidates=html_budget,
                     request_budget=article_request_budget,
+                    checked_at=checked_at,
+                    hours=hours,
                 )
 
                 attempted = extracted.attempted_urls
@@ -1274,6 +1284,7 @@ async def discover_sources(
                     html_budget=html_budgets.get(url, 0),
                     article_request_budget=article_request_budget,
                     defer_html=len(active_html) > 1 and url not in early_html,
+                    explicit_listing=url in early_html,
                 )
 
         fetched = await asyncio.gather(*(fetch_scheduled(url) for url in batch))
