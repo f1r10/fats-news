@@ -1,3 +1,4 @@
+import os
 import argparse
 import asyncio
 import json
@@ -371,7 +372,8 @@ def main():
     partial_mode=False
     if not any((args.direct_only,args.feeds_only,args.index_only,args.index_fallback,args.cold,args.audit,args.open_on_failure,
                 automatic_feeds,json_lists)):
-        from fats_news.brain.site_learning import lookup_plan, lookup_partial_plan, replay, mark_partial, unavailable_result
+        from fats_news.brain.site_learning import lookup_plan, lookup_partial_plan, replay, mark_partial, unavailable_result, learning_path
+        from fats_news.discovery.metadata_cache import metadata_path
         import sqlite3
         try:
             learned,study=lookup_plan(args.url,args.hours)
@@ -383,7 +385,8 @@ def main():
     if learned:
         profile,proof=learned
         try:
-            result,_,_,_=asyncio.run(replay(profile,args.hours,None,requested=args.url,limits=limits,article_budget=proof.get("article_budget")))
+            cache_path=None if args.no_learn or os.getenv("FAST_NEWS_DISABLE_METADATA_CACHE")=="1" else metadata_path(learning_path())
+            result,_,_,_=asyncio.run(replay(profile,args.hours,None,requested=args.url,limits=limits,article_budget=proof.get("article_budget"),cache_path=cache_path))
         except (ValueError,OSError,RuntimeError) as exc:
             parser.error(str(exc))
         if partial_mode:

@@ -405,3 +405,70 @@ async def test_zero_article_budget_still_parses_current_listing_and_feed():
     assert len(calls)==3
     assert len(result.report.confirmed)==2
     assert any(o.kind==SourceKind.HTML_LISTING for o in discovery.observations)
+
+
+@pytest.mark.asyncio
+async def test_incremental_metadata_uses_only_fresh_advertised_urls(tmp_path):
+    from fats_news.brain.models import SiteProfile,SourcePlan
+    from fats_news.core.models import SourceKind
+    from fats_news.brain.site_learning import replay
+    from datetime import timedelta
+    cache=tmp_path/"metadata.sqlite3"
+    item=ROOT+"news/unique"
+    calls=[]
+    advertised=True
+    def handler(req):
+        url=str(req.url)
+        calls.append(url)
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if url==FEED:
+            return httpx.Response(200,text=feed())
+        if url==ROOT:
+            body='<html><body><a href="/news/unique">Unique story</a></body></html>' if advertised else "<html><body>Empty</body></html>"
+            return httpx.Response(200,text=body)
+        assert url==item
+        return httpx.Response(200,text='<html><head><meta property="og:type" content="article"><meta property="article:published_time" content="2026-12-06T16:45:00Z"></head><body><h1>Unique story</h1></body></html>')
+    profile=SiteProfile(ROOT,learned_window_hours=24,sources=(
+        SourcePlan(FEED,SourceKind.RSS,"rss"),
+        SourcePlan(ROOT,SourceKind.HTML_LISTING,"html_listing")))
+    transport=httpx.MockTransport(handler)
+    first,_,_,_=await replay(profile,24,NOW,transport=transport,cache_path=cache)
+    assert item in calls and any(a.url==item for a in first.report.confirmed)
+    assert cache.exists()
+    calls.clear()
+    second,_,_,_=await replay(profile,24,NOW+timedelta(minutes=1),transport=transport,cache_path=cache)
+    assert item not in calls and any(a.url==item for a in second.report.confirmed)
+    assert second.report.diagnostic_counts["metadata_cache_hits"]==1
+    advertised=False
+    calls.clear()
+    third,_,_,_=await replay(profile,24,NOW+timedelta(minutes=2),transport=transport,cache_path=cache)
+    assert item not in calls and not any(a.url==item for a in third.report.articles)
+    advertised=True
+    calls.clear()
+    await replay(profile,24,NOW+timedelta(hours=7),transport=transport,cache_path=cache)
+    assert item in calls
+
+
+def test_metadata_cache_honors_no_store_and_current_robots(tmp_path):
+    from fats_news.discovery.metadata_cache import MetadataCache
+    from fats_news.discovery.homepage import AccessPolicy
+    from fats_news.core.models import Article
+    from fats_news.core.client import HTTPResponse
+    from urllib.robotparser import RobotFileParser
+    url=ROOT+"news/1"
+    item=Article(url,published_at=NOW,metadata={"publication_evidence":[
+        {"field":"jsonld:datePublished","value":NOW.isoformat()}]})
+    path=tmp_path/"cache.sqlite3"
+    cache=MetadataCache(path,ROOT,None,None,NOW)
+    allowed=AccessPolicy(root_url=ROOT,allowed=True)
+    cache.record(url,HTTPResponse(url,200,httpx.Headers({"cache-control":"no-store"}),b""),item,allowed)
+    cache.flush()
+    assert not path.exists()
+    cache.record(url,HTTPResponse(url,200,httpx.Headers(),b""),item,allowed)
+    cache.flush()
+    assert len(cache.get_many([url],allowed))==1
+    robots=RobotFileParser()
+    robots.parse(["User-agent: *","Disallow: /news/"])
+    assert cache.get_many([url],AccessPolicy(root_url=ROOT,allowed=True,robots=robots))==[]
+    assert MetadataCache(path,ROOT,"Asia/Baku",None,NOW).get_many([url],allowed)==[]

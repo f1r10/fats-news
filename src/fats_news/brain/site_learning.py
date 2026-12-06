@@ -38,6 +38,7 @@ from fats_news.engine import EngineResult, combine_discoveries
 from fats_news.parsers.dates import classify_articles
 from fats_news.parsers.merge import merge_articles
 from fats_news.discovery.article_identity import article_identity, normalize_discovery
+from fats_news.discovery.metadata_cache import MetadataCache, metadata_path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS studies (
@@ -393,7 +394,7 @@ def trace(discovery):
 
 
 @isolated_publication_scan
-async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prior_sources=(),deep=False):
+async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prior_sources=(),deep=False,cache_path=None):
     """Dedicated profiler: evaluate cheap structured sources before costly HTML.
 
     All phases share one hard budget. No template guessing, fabricated IDs,
@@ -412,6 +413,9 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
         root = policy.root_url
         zone,calendar = select_publication_settings(root,target)
         bind_publication(root,zone,calendar)
+        # Seed only from real page verification; deep reference never reads
+        # historical metadata, so coverage comparisons remain independent.
+        client.metadata_cache=MetadataCache(cache_path,root,zone,calendar,now,read=False) if cache_path else None
         approved = configured_external_roots(root,target)
         await authorize_external_sources(client,policy,approved)
         warnings = list(home.errors)+list(policy.errors)
@@ -459,13 +463,15 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
             result.errors=list(dict.fromkeys(warnings+result.errors))
         restricted = blocked(client,policy) or (not policy.permits(root) and not result.observations)
         result.truncated |= client.resource_limited or restricted
+        if client.metadata_cache is not None and not restricted and not client.resource_limited:
+            client.metadata_cache.flush()
     metrics.duration_ms = (time.monotonic()-started)*1000
     result=normalize_discovery(result,now=now,hours=hours)
     return result,metrics,root,zone,calendar,restricted
 
 
 @isolated_publication_scan
-async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,pacing=None,article_budget=None):
+async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,pacing=None,article_budget=None,cache_path=None):
     """Only compiled sources plus explicit pagination. Never cold-discover."""
     now = clock(now)
     if article_budget is not None and (type(article_budget)!=int or not 0<=article_budget<=40):
@@ -482,6 +488,7 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
     start = time.monotonic()
     discovery = SourceDiscovery()
     reason = None
+    cache=None
     roots = list(dict.fromkeys(s.url for s in planned_sources(profile)))
     # An ordinary learned scan never receives a bigger budget than the
     # replay used for activation. Caller limits can only narrow it.
@@ -506,6 +513,9 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
             elif any(not policy.source_permits(u) for u in roots):
                 reason = "learned_source_policy_changed"
             else:
+                if cache_path is not None:
+                    cache=MetadataCache(cache_path,root,zone,calendar,now)
+                    client.metadata_cache=cache
                 discovery = await discover_sources(client,roots,policy,hours=hours,now=now,
                     max_sources=budget["max_source_documents"],follow_indexes=False,html_profile=profile,
                     reuse_known_dates=True)
@@ -513,6 +523,8 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
                     reason = "learned_access_restricted"
                 elif client.resource_limited:
                     reason = "learned_resource_limit"
+                elif cache is not None:
+                    cache.flush()
     raw_unique=len({a.url for a in discovery.articles})
     discovery=normalize_discovery(discovery,now=now,hours=hours)
     aliases_collapsed=raw_unique-len(discovery.articles)
@@ -535,7 +547,12 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
         status=reason or ("learned_results" if any(a.date_status.value=="CONFIRMED" for a in articles) else "learned_no_recent_observed"),
         articles=articles,metrics=metrics,errors=list(discovery.errors),
         discovered_sources=roots,executed_sources=discovery.executed_urls,
-        source_trace=trace(discovery),diagnostic_counts={"article_aliases_collapsed":aliases_collapsed})
+        source_trace=trace(discovery),diagnostic_counts={"article_aliases_collapsed":aliases_collapsed,
+            "metadata_cache_hits":len(cache.hits) if cache else 0,"metadata_cache_errors":cache.errors if cache else 0})
+    if cache and cache.hits:
+        report.errors.append(f"Reused recent verified metadata for {len(cache.hits)} currently advertised article URLs; coverage remains unverified.")
+    if cache and cache.errors:
+        report.errors.append("Metadata cache unavailable; live verification continued.")
     if reason:
         report.errors.append("Run site-learn to revalidate this plan; no broad discovery was started.")
     if not horizon:
@@ -599,7 +616,7 @@ async def optimize_article_budget(profile,reference,baseline,hours,now,*,target,
 
 
 async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provisional=False,
-                     transport=None,train_limits=None,replay_limits=None,deep=False):
+                     transport=None,train_limits=None,replay_limits=None,deep=False,cache_path=None):
     target=target_origin(target)
     now=clock(now)
     windows=tuple(sorted(set(windows)))
@@ -613,7 +630,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
     remembered=tuple(dict.fromkeys(x["url"] for x in (prior or {}).get("source_memory",[])
                   if x.get("success") and x.get("kind") in {k.value for k in STRUCTURED}
                   and isinstance(x.get("url"),str)))[:16]
-    reference,metrics,root,zone,calendar,restricted=await explore(target,max(windows),now,limits=train_limits,transport=transport,pacing=pacing,prior_sources=remembered,deep=deep)
+    reference,metrics,root,zone,calendar,restricted=await explore(target,max(windows),now,limits=train_limits,transport=transport,pacing=pacing,prior_sources=remembered,deep=deep,cache_path=cache_path if deep else None)
     reference=normalize_discovery(reference,now=now,hours=max(windows))
     evidence={"origin":target,"canonical_origin":root,"checked_at":now.isoformat(),
               "learning_mode":"deep" if deep else "standard",
@@ -765,7 +782,7 @@ def mark_partial(result):
     return result
 
 
-async def refresh_site(target,windows=(1,24,72),*,path=None,now=None,transport=None,limits=None):
+async def refresh_site(target,windows=(1,24,72),*,path=None,now=None,transport=None,limits=None,cache_path=None):
     """Check saved plans without changing their training evidence or crawling.
 
     A health check is not a new independent reference audit. A zero-result
@@ -817,12 +834,13 @@ async def refresh_site(target,windows=(1,24,72),*,path=None,now=None,transport=N
                     reused_from_hours=wide,http_requests=0,trained_window=profile.learned_window_hours)
                 continue
         result,discovery,reason,horizon=await replay(profile,hours,now,requested=target,
-                                                    limits=limits,transport=transport,pacing=pacing,article_budget=proof.get("article_budget"))
+                                                    limits=limits,transport=transport,pacing=pacing,article_budget=proof.get("article_budget"),cache_path=cache_path)
         if partial_mode:
             mark_partial(result)
         row.update(status=result.report.status,healthy=not partial_mode and reason is None and horizon,
             partial=partial_mode,
             confirmed=len(result.report.confirmed),live_horizon_support=horizon,
+            metadata_cache_hits=result.report.diagnostic_counts.get("metadata_cache_hits",0),
             http_requests=result.report.metrics.http_requests,duration_ms=round(result.report.metrics.duration_ms,2),
             trained_window=profile.learned_window_hours,
             validation_reasons=list(result.validation.reasons if result.validation else ()),
@@ -865,11 +883,12 @@ def main(argv=None):
         if not args.confirm_authorized:
             p.error("Confirm authorized publisher access before learning")
         windows=tuple(int(x) for x in args.windows.split(","))
+        cache_path=None if os.getenv("FAST_NEWS_DISABLE_METADATA_CACHE")=="1" else metadata_path(learning_path())
         if args.refresh:
-            evidence=asyncio.run(refresh_site(args.site,windows))
+            evidence=asyncio.run(refresh_site(args.site,windows,cache_path=cache_path))
             print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
             return 0 if all(w["healthy"] for w in evidence["windows"]) else 2
-        evidence=asyncio.run(train_site(args.site,windows,accept_provisional=args.accept_provisional,deep=args.deep))
+        evidence=asyncio.run(train_site(args.site,windows,accept_provisional=args.accept_provisional,deep=args.deep,cache_path=cache_path))
         print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
         return 0 if any(w["activated"] or w.get("partial_saved") for w in evidence["windows"]) else 2
     except (ValueError,OSError,sqlite3.Error) as exc:

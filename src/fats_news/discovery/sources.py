@@ -1571,12 +1571,22 @@ async def discover_sources(
         if reuse_known_dates:
             from fats_news.discovery.article_candidates import normalize_candidate
             from dataclasses import replace
-            # All evidence is from this scan. Retain original source_document;
-            # these copies represent matching link membership, not independent
-            # publication timestamps. Conflicted/unknown dates never qualify.
+            # Prefer current evidence; metadata cache is optional and
+            # cannot replace an explicit or conflicting live timestamp.
+            # Copies represent membership, not independent corroboration.
             from fats_news.discovery.article_identity import article_identity, merge_identity
-            existing={article_identity(a.url):a for a in merge_identity(list(known_articles)+result.articles)
+            live=merge_identity(list(known_articles)+result.articles)
+            existing={article_identity(a.url):a for a in live
                       if a.published_at is not None and not a.metadata.get("publication_conflict") and policy.permits(a.url)}
+            conflicts={article_identity(a.url) for a in live if a.metadata.get("publication_conflict")}
+            cache=getattr(client,"metadata_cache",None)
+            if cache is not None:
+                candidates={u for _,doc in html_cohort for raw in doc.links+[a.url for a in doc.articles]
+                            if (u:=normalize_candidate(raw,policy.root_url)) and policy.permits(u)
+                            and article_identity(u) not in existing and article_identity(u) not in conflicts}
+                for row in merge_identity(cache.get_many(candidates,policy)):
+                    if row.published_at is not None and not row.metadata.get("publication_conflict"):
+                        existing.setdefault(article_identity(row.url),row)
             for observation,document in html_cohort:
                 urls={u for raw in document.links+[a.url for a in document.articles]
                       if (u:=normalize_candidate(raw,policy.root_url)) and article_identity(u) in existing and policy.permits(u)}

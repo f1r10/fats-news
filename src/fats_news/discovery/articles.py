@@ -173,6 +173,9 @@ async def extract_articles(
                     return None
 
                 article.metadata.setdefault("source_document", response.url)
+                cache=getattr(client,"metadata_cache",None)
+                if cache is not None:
+                    cache.record(url,response,article,policy)
                 if request_budget is not None and article.url == url == response.url:
                     request_budget.verified[url] = article
                 return article
