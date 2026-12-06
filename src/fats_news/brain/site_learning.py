@@ -17,14 +17,15 @@ import time
 from urllib.parse import urlsplit, parse_qsl
 
 from fats_news.brain.compiler import compile_strategy
+from fats_news.brain.models import PlanRole
 from fats_news.brain.coverage import audit_coverage, validate_execution
 from fats_news.brain.patterns import learn_url_patterns
 from fats_news.brain.planner import ExecutionPlan
 from fats_news.brain.store import DEFAULT_DB_PATH, site_key, encode_profile, decode_profile
-from fats_news.brain.temporal import live_horizon_supports
+from fats_news.brain.temporal import live_horizon_supports, learned_horizon_supports
 from fats_news.core.client import HTTPClient, ScanResourceLimit
 from fats_news.core.coverage_budget import archive_partition
-from fats_news.core.models import DiscoveryReport, ScanMetrics, ScanMode
+from fats_news.core.models import DiscoveryReport, ScanMetrics, ScanMode, SourceKind
 from fats_news.core.publication_context import (
     bind_publication, isolated_publication_scan, select_publication_settings,
 )
@@ -185,20 +186,64 @@ def planned_sources(profile):
                     if "publication:corroboration" in s.coverage_groups))
 
 
-def static_primary(profile):
-    """V1 does not freeze date-specific/numbered archive leaves.
-
-    A dynamic archive resolver will need its own evidence and replay rules.
-    """
-    for source in planned_sources(profile):
-        p = urlsplit(source.url)
-        if (archive_partition(source.url) is not None
-                or sitemap_sample_family(source.url) is not None
+def stable_root(url):
+    p = urlsplit(url)
+    return not (archive_partition(url) is not None
+                or sitemap_sample_family(url) is not None
                 or re.search(r"/(?:19|20)\d{2}/\d{1,2}(?:/\d{1,2})?(?:/|$)",p.path)
+                or re.search(r"/(?:page|pages|archive)/\d+(?:/|$)",p.path,re.I)
                 or any(k.lower() in {"date","day","month","year","pageindex","pagenumber","page","offset"}
-                       for k,_ in parse_qsl(p.query))):
-            return False
-    return bool(profile.primary_sources)
+                       for k,_ in parse_qsl(p.query)))
+
+
+def static_primary(profile):
+    """Never freeze a moving pagination cursor as a reusable root."""
+    return bool(profile.primary_sources) and all(stable_root(s.url) for s in planned_sources(profile))
+
+
+STRUCTURED = {SourceKind.RSS,SourceKind.ATOM,SourceKind.NEWS_SITEMAP,SourceKind.JSON_API}
+
+
+def structured_boundary(discovery,hours,now):
+    cutoff=now-timedelta(hours=hours)
+    return any(o.success and o.kind in STRUCTURED and o.articles_found>0
+        and o.articles_found==o.dated_articles and o.recent_articles>0
+        and o.oldest_published_at is not None and o.oldest_published_at<=cutoff
+        for o in discovery.observations)
+
+
+def choose_profile(root,reference,hours,now,metrics,zone,calendar):
+    """Select the least expensive observed route, not all redundant listings.
+
+    A structured-only proposal must retain the observed URL/date evidence.
+    All remaining observed sources stay in the inventory; no new permission.
+    """
+    def compile(d):
+        return compile_strategy(root,d,checked_at=now,hours=hours,duration_ms=metrics.duration_ms,
+                                retain_redundant_html=False)
+    full=compile(reference)
+    baseline=confirmed_map(reference,hours,now)
+    # A structured-only proposal uses actual per-source evidence, not
+    # the result of fetching the whole reference again.
+    observations=[o for o in reference.observations if o.kind in STRUCTURED and o.success]
+    urls={o.url for o in observations}
+    rows={u:reference.source_articles.get(u,[]) for u in urls}
+    cheap=replace(reference,observations=observations,source_articles=rows,
+                  articles=[a for group in rows.values() for a in group])
+    observed=confirmed_map(cheap,hours,now)
+    matching=sum(observed.get(u)==stamp for u,stamp in baseline.items())
+    # Never omit an observed conflicting date or a required corroborator.
+    no_conflicts=not any(a.metadata.get("publication_conflict") for a in result_articles(reference,hours,now))
+    selected=full
+    if (baseline and matching/len(baseline)>=.99 and all(baseline.get(u)==stamp for u,stamp in observed.items())
+            and no_conflicts):
+        candidate=compile(cheap)
+        if static_primary(candidate) and learned_horizon_supports(candidate,hours):
+            keys={s.url for s in candidate.sources}
+            alternatives=tuple(replace(s,role=PlanRole.FALLBACK) if s.role==PlanRole.PRIMARY else s
+                               for s in full.sources if s.url not in keys)
+            selected=replace(candidate,sources=candidate.sources+alternatives)
+    return replace(selected,publication_timezone=zone,publication_calendar=calendar)
 
 
 def result_articles(discovery,hours,now):
@@ -215,7 +260,7 @@ def trace(discovery):
 
 @isolated_publication_scan
 async def explore(target,hours,now,*,limits=None,transport=None,pacing=None):
-    """Dedicated profiler: observe listing candidates before broad structured inventory.
+    """Dedicated profiler: evaluate cheap structured sources before costly HTML.
 
     All phases share one hard budget. No template guessing, fabricated IDs,
     private API access, or arbitrary cross-origin probes.
@@ -236,9 +281,8 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None):
         if blocked(client,policy):
             result = SourceDiscovery(errors=warnings,truncated=True)
         else:
-            # Compare explicit HTML routes independently of RSS/sitemap
-            # inventory. This differs from normal cold fallback, which
-            # only investigates HTML after a zero result.
+            # Explore the cheapest structured paths first. Only expand
+            # listings when the observed structured horizon is insufficient.
             try:
                 structured = catalog_sources(policy)
                 listings = catalog_sources(policy,listing=True)
@@ -250,20 +294,30 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None):
             route = ROUTES.get(host)
             reviewed = [route.root+s for s in route.sources if not s.endswith(".xml")] if route and route.root==root else []
             roots = list(dict.fromkeys(reviewed+listings+home.listing_urls[:3]+[root]))
-            roots = [u for u in roots if policy.permits(u)][:8]
-            first = SourceDiscovery()
-            if roots and not client.resource_limited:
-                first = await discover_sources(client,roots,policy,hours=hours,now=now,
+            roots = [u for u in roots if policy.permits(u) and stable_root(u)][:6]
+            # Explicit feed and news-sitemap advertisements are valuable
+            # even when a large generic inventory appears first.
+            preferred=list(dict.fromkeys(list(policy.authorized_source_roots)+home.feed_urls+[
+                u for u in structured+home.candidate_urls
+                if re.search(r"(?:news|rss|atom|feed)",urlsplit(u).path,re.I)
+                and stable_root(u)]))
+            candidates=list(dict.fromkeys(preferred+structured+home.candidate_urls))
+            first=SourceDiscovery()
+            if candidates and not client.resource_limited:
+                first=await discover_sources(client,candidates,policy,hours=hours,now=now,
+                    max_sources=min(24,budget["max_source_documents"]),follow_indexes=True,
+                    prefer_wordpress=True,reserve_recovery=True,preferred_root_urls=set(preferred))
+            second=SourceDiscovery()
+            if structured_boundary(first,hours,now) and not first.pagination_incomplete:
+                # Deliberately incomplete reference. The operator must opt
+                # into provisional activation; do not certify omitted HTML.
+                warnings.append("Structured sources span requested horizon; costly listing comparison deferred")
+                first.truncated=True
+            elif roots and not blocked(client,policy) and not client.resource_limited:
+                second=await discover_sources(client,roots,policy,hours=hours,now=now,
                     max_sources=max(1,len(roots)),follow_indexes=False,html_listing_urls=set(roots))
-            second = SourceDiscovery()
-            if not blocked(client,policy) and not client.resource_limited:
-                candidates = list(dict.fromkeys(list(policy.authorized_source_roots)+structured+home.candidate_urls))
-                candidates = [u for u in candidates if u not in first.executed_urls]
-                if candidates:
-                    second = await discover_sources(client,candidates,policy,hours=hours,now=now,
-                        max_sources=budget["max_source_documents"],follow_indexes=True)
-            result = combine_discoveries(first,second)
-            result.errors = list(dict.fromkeys(warnings+result.errors))
+            result=combine_discoveries(first,second)
+            result.errors=list(dict.fromkeys(warnings+result.errors))
         restricted = blocked(client,policy) or (not policy.permits(root) and not result.observations)
         result.truncated |= client.resource_limited or restricted
     metrics.duration_ms = (time.monotonic()-started)*1000
@@ -389,13 +443,14 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
         if stop:
             proof["status"]="access_restricted"
             continue
-        profile=compile_strategy(root,reference,checked_at=now,hours=hours,duration_ms=metrics.duration_ms)
-        profile=replace(profile,publication_timezone=zone,publication_calendar=calendar)
+        profile=choose_profile(root,reference,hours,now,metrics,zone,calendar)
         profile=learn_url_patterns(profile,[a for a in result_articles(reference,hours,now) if a.date_status.value=="CONFIRMED"])
         proof["source_roles"]={role:sum(s.role.value==role for s in profile.sources)
                               for role in ("primary","fallback","inventory","exploration")}
-        proof["excluded_from_normal_scan"]=[{"url":s.url,"role":s.role.value}
+        excluded=[{"url":s.url,"role":s.role.value}
             for s in profile.sources if s.role.value!="primary" and "publication:corroboration" not in s.coverage_groups]
+        proof["excluded_source_count"]=len(excluded)
+        proof["excluded_from_normal_scan"]=excluded[:12]
         proof["primary_sources"]=[s.url for s in profile.primary_sources]
         if not profile.primary_sources:
             proof["status"]="no_verified_recent_source"
@@ -407,6 +462,8 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
         proof.update(assessment(reference,candidate,hours,now))
         proof["replay_metrics"]=asdict(result.report.metrics)
         proof["live_horizon_support"]=horizon
+        proof["validation_reasons"]=list(result.validation.reasons if result.validation else ())
+        proof["replay_warnings"]=result.report.errors[:20]
         proof["status"]=reason or "replay_evaluated"
         if reason=="learned_access_restricted":
             stop=True
