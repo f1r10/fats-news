@@ -1574,13 +1574,15 @@ async def discover_sources(
             # All evidence is from this scan. Retain original source_document;
             # these copies represent matching link membership, not independent
             # publication timestamps. Conflicted/unknown dates never qualify.
-            existing={a.url:a for a in merge_articles(list(known_articles)+result.articles)
-                      if a.published_at is not None and not a.metadata.get("publication_conflict")}
+            from fats_news.discovery.article_identity import article_identity, merge_identity
+            existing={article_identity(a.url):a for a in merge_identity(list(known_articles)+result.articles)
+                      if a.published_at is not None and not a.metadata.get("publication_conflict") and policy.permits(a.url)}
             for observation,document in html_cohort:
                 urls={u for raw in document.links+[a.url for a in document.articles]
-                      if (u:=normalize_candidate(raw,policy.root_url)) in existing and policy.permits(u)}
+                      if (u:=normalize_candidate(raw,policy.root_url)) and article_identity(u) in existing and policy.permits(u)}
                 document.articles=merge_articles(document.articles+[
-                    replace(existing[u],metadata=dict(existing[u].metadata)) for u in sorted(urls)])
+                    replace(existing[article_identity(u)],url=u,metadata=dict(existing[article_identity(u)].metadata))
+                    for u in sorted(urls)])
         verified, extraction_errors = await extract_article_cohort(client, policy, html_cohort, article_request_budget, articles=result.articles, checked_at=checked_at, hours=hours)
         result.errors.extend(extraction_errors)
         for observation, document in html_cohort:

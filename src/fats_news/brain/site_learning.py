@@ -37,6 +37,7 @@ from fats_news.discovery.sources import SourceDiscovery, discover_sources, sitem
 from fats_news.engine import EngineResult, combine_discoveries
 from fats_news.parsers.dates import classify_articles
 from fats_news.parsers.merge import merge_articles
+from fats_news.discovery.article_identity import article_identity, normalize_discovery
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS studies (
@@ -453,6 +454,7 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
         restricted = blocked(client,policy) or (not policy.permits(root) and not result.observations)
         result.truncated |= client.resource_limited or restricted
     metrics.duration_ms = (time.monotonic()-started)*1000
+    result=normalize_discovery(result,now=now,hours=hours)
     return result,metrics,root,zone,calendar,restricted
 
 
@@ -500,6 +502,9 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
                     reason = "learned_access_restricted"
                 elif client.resource_limited:
                     reason = "learned_resource_limit"
+    raw_unique=len({a.url for a in discovery.articles})
+    discovery=normalize_discovery(discovery,now=now,hours=hours)
+    aliases_collapsed=raw_unique-len(discovery.articles)
     validation = validate_execution(profile,discovery,checked_at=now,hours=hours)
     # A legitimate zero in a quiet hour is not by itself a reason to run
     # a discovery crawler. Unknown dates, parser drift and limits are.
@@ -519,7 +524,7 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
         status=reason or ("learned_results" if any(a.date_status.value=="CONFIRMED" for a in articles) else "learned_no_recent_observed"),
         articles=articles,metrics=metrics,errors=list(discovery.errors),
         discovered_sources=roots,executed_sources=discovery.executed_urls,
-        source_trace=trace(discovery))
+        source_trace=trace(discovery),diagnostic_counts={"article_aliases_collapsed":aliases_collapsed})
     if reason:
         report.errors.append("Run site-learn to revalidate this plan; no broad discovery was started.")
     if not horizon:
@@ -533,7 +538,7 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
 
 
 def confirmed_map(discovery,hours,now):
-    return {a.url:a.published_at for a in result_articles(discovery,hours,now)
+    return {article_identity(a.url):a.published_at for a in result_articles(discovery,hours,now)
             if a.date_status.value=="CONFIRMED"}
 
 
@@ -568,6 +573,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
                   if x.get("success") and x.get("kind") in {k.value for k in STRUCTURED}
                   and isinstance(x.get("url"),str)))[:16]
     reference,metrics,root,zone,calendar,restricted=await explore(target,max(windows),now,limits=train_limits,transport=transport,pacing=pacing,prior_sources=remembered)
+    reference=normalize_discovery(reference,now=now,hours=max(windows))
     evidence={"origin":target,"canonical_origin":root,"checked_at":now.isoformat(),
               "reference_metrics":asdict(metrics),"reference_incomplete":bool(reference.truncated or reference.errors),
               "restricted":restricted,"windows":[],"source_observations":len(reference.observations),

@@ -275,3 +275,34 @@ async def test_partial_learning_returns_current_results_without_false_activation
     # A later strict training must not revive the partial route.
     await sl.train_site(ROOT,(24,),path=db,now=NOW,accept_provisional=False,transport=transport)
     assert sl.lookup_partial_plan(ROOT,24,db) is None
+
+
+def test_aawsat_reviewed_identity_only_observed_urls_and_conflicts():
+    from fats_news.discovery.article_identity import article_identity,merge_identity,normalize_discovery
+    from fats_news.discovery.sources import SourceDiscovery,SourceObservation
+    from fats_news.core.models import Article,SourceKind
+    from datetime import timedelta
+    node="https://aawsat.com/node/5349807"
+    alias="https://aawsat.com/%D8%A7%D9%84%D8%B9%D8%A7%D9%84%D9%85/5349807-%D8%AE%D8%A8%D8%B1"
+    other="https://example.com/node/5349807"
+    assert article_identity(node)==article_identity(alias)
+    assert article_identity(other)==other
+    assert article_identity(alias+"?x=1")==alias+"?x=1"
+    assert article_identity("https://english.aawsat.com/node/5349807")!="https://aawsat.com/node/5349807"
+    a=Article(node,title="same",published_at=NOW)
+    b=Article(alias,title="same",published_at=NOW)
+    assert merge_identity([b])[0].url==alias
+    assert [x.url for x in merge_identity([a,b])]==[node]
+    conflicting=Article(alias,title="same",published_at=NOW-timedelta(minutes=2))
+    result=merge_identity([a,conflicting])
+    assert len(result)==1 and result[0].published_at is None
+    assert result[0].metadata["publication_conflict"]
+    feed="https://aawsat.com/feed"
+    home="https://aawsat.com/"
+    discovery=SourceDiscovery(articles=[a,b],source_articles={feed:[a],home:[b]},
+        observations=[SourceObservation(url=feed,kind=SourceKind.RSS,success=True),
+                      SourceObservation(url=home,kind=SourceKind.HTML_LISTING,success=True)])
+    normalized=normalize_discovery(discovery,now=NOW,hours=24)
+    assert len(normalized.articles)==1
+    assert normalized.source_articles[home][0].url==node
+    assert normalized.observations[1].recent_articles==1
