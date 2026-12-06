@@ -872,6 +872,7 @@ async def discover_sources(
     html_budgets = {}
     article_request_budget = None
     html_cohort = []
+    recovery_cohort = []
 
     if active_html:
 
@@ -882,7 +883,10 @@ async def discover_sources(
         if budget < 1:
             raise ValueError("Invalid HTML extraction budget")
 
-        each, remainder = divmod(budget, len(active_html))
+        # Early listings should not monopolize all article slots before
+        # structured sitemap candidates have even been discovered.
+        early_budget = max(1, budget * 3 // 5) if reserve_recovery and early_html else budget
+        each, remainder = divmod(early_budget, len(active_html))
 
         html_budgets = {
             url: (each + int(index < remainder) if url in early_html or len(active_html) == 1 else budget)
@@ -1412,6 +1416,32 @@ async def discover_sources(
                 document.articles
             )
 
+            if reserve_recovery and prefer_wordpress and follow_indexes:
+                # A news sitemap or feed explicitly advertises articles.
+                # Ordinary maps qualify only as live scheduling candidates,
+                # never as evidence of publication time.
+                parts = urlsplit(observation.url)
+                leaf = parts.path.rsplit("/", 1)[-1].lower()
+                query = dict(parse_qsl(parts.query))
+                part = archive_partition(observation.url)
+                window_start = checked_at - timedelta(hours=hours, days=1)
+                recent_query = False
+                try:
+                    query_day = datetime.strptime(query.get("date", ""), "%Y-%m-%d").date()
+                    recent_query = window_start.date() <= query_day <= checked_at.date()
+                except ValueError:
+                    pass
+                live_map = (observation.url in preferred_roots or "latest" in leaf
+                    or recent_query or (part is not None and part[1] <= checked_at and part[2] > window_start))
+                structured = document.kind in {SourceKind.NEWS_SITEMAP, SourceKind.RSS, SourceKind.ATOM, SourceKind.JSON_API}
+                if ((structured and any(a.published_at is None for a in document.articles))
+                        or (document.kind == SourceKind.URL_SITEMAP and live_map and document.links)):
+                    from dataclasses import replace
+                    # Feed pagination/navigation URLs must not become
+                    # article candidates. Ordinary sitemap links are allowed.
+                    candidate_doc = replace(document, links=document.links if document.kind == SourceKind.URL_SITEMAP else [])
+                    recovery_cohort.append((observation, candidate_doc))
+
             parent = (
                 observation.final_url
                 or observation.url
@@ -1495,6 +1525,41 @@ async def discover_sources(
             # avtomatik HTTP sorğusuna çevrilmir.
             # Article Metadata fallback sonradan
             # ayrıca büdcə ilə işləyəcək.
+
+    if (recovery_cohort and not any(o.recent_articles for o in result.observations)
+            and not client.resource_limited and not client.access_blocked(policy.root_url)
+            and not client.rate_limited(policy.root_url) and not client.server_blocked(policy.root_url)):
+        from fats_news.discovery.articles import ArticleRequestBudget, extract_article_cohort
+        from fats_news.parsers.merge import merge_articles
+        if client.article_request_budget is None:
+            client.article_request_budget = ArticleRequestBudget(int(os.getenv("FAST_NEWS_MAX_ARTICLE_REQUESTS", "40")))
+        # Recovery is bounded, balanced across explicit sources, and
+        # shares the same deduplication and hard request budget.
+        verified, extraction_errors = await extract_article_cohort(
+            client, policy, recovery_cohort, client.article_request_budget,
+            articles=result.articles, checked_at=checked_at, hours=hours, max_slots=16)
+        result.errors.extend(extraction_errors)
+        if verified:
+            result.errors.append("Bounded structured article verification; coverage is provisional")
+        for observation, document in recovery_cohort:
+            rows = verified.get(observation.url, [])
+            if not rows:
+                continue
+            combined = merge_articles(result.source_articles[observation.url] + rows)
+            result.articles.extend(rows)
+            result.source_articles[observation.url] = combined
+            dates = [a.published_at for a in combined if a.published_at is not None]
+            observation.articles_found = len(combined)
+            observation.dated_articles = len(dates)
+            observation.oldest_published_at = min(dates, default=None)
+            observation.newest_published_at = max(dates, default=None)
+            observation.recent_articles = len({a.url for a in combined if a.published_at is not None
+                and checked_at - timedelta(hours=hours) <= a.published_at <= checked_at})
+            # Mark as HTML extraction strategy so a learned route replays
+            # article verification, rather than only the original XML map.
+            observation.kind = SourceKind.HTML_LISTING
+            observation.structure_signature = "html_listing:v1:" + document.kind.value
+            observation.parser_id = "html_listing"
 
     if html_cohort and article_request_budget is not None and not client.resource_limited and not client.access_blocked(policy.root_url) and not client.rate_limited(policy.root_url) and not client.server_blocked(policy.root_url):
         from fats_news.discovery.articles import extract_article_cohort

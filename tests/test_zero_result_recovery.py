@@ -298,3 +298,43 @@ async def test_robots_blocked_homepage_not_reported_as_parser_failure(tmp_path):
     assert result.report.status == 'robots_unavailable_or_restricted'
     assert result.report.incomplete and not result.report.confirmed
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_live_undated_sitemaps_get_balanced_article_verification(monkeypatch):
+    import httpx
+    from fats_news.core.client import HTTPClient
+    from fats_news.discovery.homepage import AccessPolicy
+    from fats_news.discovery.sources import discover_sources
+    root = 'https://publisher.example.com/'
+    first = root + 'latest_en_sitemap.xml'
+    second = root + 'news-sitemap.xml'
+    now = datetime(2026, 12, 6, 16, tzinfo=timezone.utc)
+    calls = []
+    monkeypatch.setenv('FAST_NEWS_MAX_ARTICLE_REQUESTS', '4')
+
+    def handler(req):
+        calls.append(str(req.url))
+        if str(req.url) in (first, second):
+            stem = 'en' if str(req.url) == first else 'local'
+            entries = []
+            for i in range(10):
+                url = root + f'{stem}/story-{i}'
+                entry = f'<url><loc>{url}</loc>'
+                if str(req.url) == second:
+                    entry += '<news:news><news:title>Story</news:title><news:publication_date>2026-12-06</news:publication_date></news:news>'
+                entries.append(entry+'</url>')
+            return httpx.Response(200, text='<urlset xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">' + ''.join(entries) + '</urlset>')
+        if req.url.path.startswith(('/en/', '/local/')):
+            return httpx.Response(200, text='<html><head><meta property="og:type" content="article">'
+                '<meta property="article:published_time" content="2026-12-06T15:00:00Z">'
+                '</head><h1>Actual article</h1></html>')
+        raise AssertionError(str(req.url))
+
+    async with HTTPClient(transport=httpx.MockTransport(handler)) as client:
+        result = await discover_sources(client, [first, second], AccessPolicy(root, allowed=True),
+            now=now, prefer_wordpress=True, reserve_recovery=True)
+    assert sum('/en/story-' in url for url in calls) == 2
+    assert sum('/local/story-' in url for url in calls) == 2
+    assert all(o.kind.value == 'html_listing' and o.recent_articles == 2 for o in result.observations)
+    assert any('structured article verification' in msg for msg in result.errors)

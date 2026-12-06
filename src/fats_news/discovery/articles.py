@@ -259,7 +259,7 @@ async def resolve_publication_conflicts(client, policy, profile, articles, *, ch
     return resolved, errors
 
 
-async def extract_article_cohort(client, policy, cohort, budget, *, articles=(), checked_at=None, hours=24):
+async def extract_article_cohort(client, policy, cohort, budget, *, articles=(), checked_at=None, hours=24, max_slots=None):
     """Select once across live listings. No historical article cache.
 
     Round-robin source queues, deduplicated before spending request slots.
@@ -272,7 +272,7 @@ async def extract_article_cohort(client, policy, cohort, budget, *, articles=(),
     baseline = SiteProfile(site_url=policy.root_url)
     if budget.remaining <= 0:
         return {}, []
-    slots = budget.remaining
+    slots = min(budget.remaining, max_slots) if max_slots is not None else budget.remaining
     if checked_at is not None:
         from datetime import timedelta
         from fats_news.parsers.dates import parse_publication_date
