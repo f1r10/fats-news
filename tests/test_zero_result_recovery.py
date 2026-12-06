@@ -371,3 +371,12 @@ async def test_feed_recovery_replays_with_original_parser_and_pagination(monkeyp
         assert result.observations[0].parser_id == 'rss'
         assert result.observations[0].recent_articles == 1
         assert any(a.published_at for a in result.articles)
+
+
+def test_publication_date_only_and_shapes_are_not_literal():
+    from tools.validate_publishers import publication_shape, unknown_date_reason
+    article = {'metadata': {'publication_raw': ['2026-12-06']}}
+    assert unknown_date_reason(article) == 'date_only_publication_field'
+    assert publication_shape('2026-12-06') == '0000-00-00'
+    assert publication_shape('٢٠٢٦/١٢/٠٦ ١٢:٣٠ م') == '0000/00/00 00:00 A'
+    assert publication_shape('published 2026-12-06T15:00:00Z') == 'AAAAAAAAA 0000-00-00A00:00:00A'

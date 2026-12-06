@@ -137,22 +137,47 @@ def failure_row(url, hours, status, elapsed):
             'UNKNOWN', 0, 0, 1, 'unverified', elapsed * 1000, 0, 0, 0, 1)
 
 
+def publication_values(article):
+    values = (article.get('metadata') or {}).get('publication_raw', [])
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, (list, tuple)):
+        return []
+    return [v.strip() for v in values[:16] if isinstance(v, str) and 0 < len(v.strip()) <= 256]
+
+
+def publication_shape(value):
+    """No literal article text, timestamp digits, URLs or timezone values."""
+    if not any(ch.isdecimal() for ch in value):
+        return 'no_digits'
+    value = ' '.join(value.split())
+    tokens = []
+    for ch in value[:96]:
+        if ch.isdecimal():
+            tokens.append('0')
+        elif ch.isalpha():
+            tokens.append('A')
+        elif ch in ' -/:.,+|()':
+            tokens.append(ch)
+        else:
+            tokens.append('?')
+    return ''.join(tokens)
+
+
 def unknown_date_reason(article):
     """Classify available transient publication evidence; no raw values retained."""
+    import re
     from fats_news.parsers.dates import parse_publication_date, parse_display_timestamp
     from fats_news.parsers.html_publication import local_timestamp
     metadata = article.get('metadata') or {}
     if metadata.get('publication_conflict'):
         return 'conflicting_publication_evidence'
-    values = metadata.get('publication_raw', [])
-    if isinstance(values, str):
-        values = [values]
-    if not isinstance(values, (list, tuple)):
-        values = []
-    values = [v for v in values[:16] if isinstance(v, str) and len(v) <= 256]
+    values = publication_values(article)
     if any((local_timestamp(v) is not None or parse_display_timestamp(v) is not None)
            and parse_publication_date(v) is None for v in values):
         return 'local_clock_without_resolved_timezone'
+    if values and all(re.fullmatch(r"(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})", v) for v in values):
+        return 'date_only_publication_field'
     if values:
         return 'unresolved_publication_field'
     return 'no_parseable_publication_evidence'
@@ -163,18 +188,23 @@ def write_diagnostics(directory, url, hours, payload):
     report = payload['report']
     counts = {}
     unknown_reasons = {}
+    unknown_shapes = {}
     for article in report.get('articles', []):
         status = article.get('date_status', 'UNKNOWN_DATE')
         counts[status] = counts.get(status, 0) + 1
         if status == 'UNKNOWN_DATE':
             reason = unknown_date_reason(article)
             unknown_reasons[reason] = unknown_reasons.get(reason, 0) + 1
+            for shape in set(publication_shape(v) for v in publication_values(article)):
+                if shape in unknown_shapes or len(unknown_shapes) < 32:
+                    unknown_shapes[shape] = unknown_shapes.get(shape, 0) + 1
     browser = payload.get('browser') or {}
     trace = report.get('source_trace', [])
     data = {
         'publisher': catalog_key(url), 'target_url': report.get('target_url', url),
         'hours': hours, 'checked_at': report.get('checked_at'), 'status': report.get('status'),
         'counts': counts, 'unknown_date_reasons': unknown_reasons,
+        'unknown_date_shapes': unknown_shapes,
         'metrics': report.get('metrics', {}),
         'diagnostic_counts': report.get('diagnostic_counts', {}),
         'warnings': [str(value)[:1000] for value in report.get('errors', [])[:40]],
