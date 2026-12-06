@@ -88,3 +88,27 @@ def test_missing_database_does_not_create_file(tmp_path):
     p=tmp_path/"absent.sqlite3"
     assert lookup_plan(ROOT,24,p)==(None,None)
     assert not p.exists()
+
+
+@pytest.mark.asyncio
+async def test_training_crawl_delay_does_not_send_unaffordable_request(tmp_path,monkeypatch):
+    from fats_news.brain.site_learning import TRAIN_LIMITS
+    monkeypatch.setenv("FAST_NEWS_PUBLISHER_CATALOG",str(tmp_path/"missing.json"))
+    calls=[]
+    def handler(req):
+        calls.append(str(req.url))
+        assert req.url.path=="/robots.txt"
+        return httpx.Response(200,text="User-agent: *\nAllow: /\nCrawl-delay: 60")
+    limits=dict(TRAIN_LIMITS,max_elapsed_seconds=1)
+    result=await train_site(ROOT,(24,),path=tmp_path/"study.sqlite3",now=NOW,
+        accept_provisional=True,train_limits=limits,transport=httpx.MockTransport(handler))
+    assert calls==[ROOT+"robots.txt"]
+    assert not result["windows"][0]["activated"]
+
+
+def test_learning_database_is_not_ordinary_brain(tmp_path,monkeypatch):
+    p=tmp_path/"brain.sqlite3"
+    monkeypatch.setenv("FAST_NEWS_BRAIN_DB",str(p))
+    monkeypatch.setenv("FAST_NEWS_SITE_LEARN_DB",str(p))
+    with pytest.raises(ValueError):
+        learning_path()

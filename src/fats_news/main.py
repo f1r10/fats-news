@@ -371,13 +371,17 @@ def main():
     if not any((args.direct_only,args.feeds_only,args.index_only,args.index_fallback,args.cold,args.audit,args.open_on_failure,
                 automatic_feeds,json_lists)):
         from fats_news.brain.site_learning import lookup_plan, replay, unavailable_result
+        import sqlite3
         try:
             learned,study=lookup_plan(args.url,args.hours)
-        except (ValueError,OSError) as exc:
+        except (ValueError,OSError,RuntimeError,sqlite3.Error) as exc:
             parser.error(str(exc))
     if learned:
         profile,proof=learned
-        result,_,_,_=asyncio.run(replay(profile,args.hours,None,requested=args.url,limits=limits))
+        try:
+            result,_,_,_=asyncio.run(replay(profile,args.hours,None,requested=args.url,limits=limits))
+        except (ValueError,OSError,RuntimeError) as exc:
+            parser.error(str(exc))
         result.reasons.append("trained_window:"+str(profile.learned_window_hours))
         result.reasons.append("training_status:"+proof["status"])
     elif study:

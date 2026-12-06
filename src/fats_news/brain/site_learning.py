@@ -22,7 +22,7 @@ from fats_news.brain.patterns import learn_url_patterns
 from fats_news.brain.planner import ExecutionPlan
 from fats_news.brain.store import DEFAULT_DB_PATH, site_key, encode_profile, decode_profile
 from fats_news.brain.temporal import live_horizon_supports
-from fats_news.core.client import HTTPClient
+from fats_news.core.client import HTTPClient, ScanResourceLimit
 from fats_news.core.coverage_budget import archive_partition
 from fats_news.core.models import DiscoveryReport, ScanMetrics, ScanMode
 from fats_news.core.publication_context import (
@@ -30,7 +30,7 @@ from fats_news.core.publication_context import (
 )
 from fats_news.discovery.canonical import canonical_redirect_allowed
 from fats_news.discovery.federation import configured_external_roots, authorize_external_sources
-from fats_news.discovery.homepage import discover_homepage, discover_robots
+from fats_news.discovery.homepage import discover_homepage, discover_robots, USER_AGENT
 from fats_news.discovery.publisher_catalog import catalog_sources
 from fats_news.discovery.sources import SourceDiscovery, discover_sources, sitemap_sample_family
 from fats_news.engine import EngineResult, combine_discoveries
@@ -55,8 +55,59 @@ TRAIN_LIMITS = dict(max_requests=240, max_total_bytes=100*1024*1024,
 
 def learning_path():
     explicit = os.getenv("FAST_NEWS_SITE_LEARN_DB")
-    brain = Path(os.getenv("FAST_NEWS_BRAIN_DB") or DEFAULT_DB_PATH)
-    return Path(explicit).expanduser().resolve() if explicit else brain.with_name(brain.stem+".site-learn.sqlite3").resolve()
+    brain = Path(os.getenv("FAST_NEWS_BRAIN_DB") or DEFAULT_DB_PATH).expanduser().resolve()
+    path = Path(explicit).expanduser().resolve() if explicit else brain.with_name(brain.stem+".site-learn.sqlite3")
+    if path == brain:
+        raise ValueError("Site-learning database must be separate from ordinary Brain")
+    return path
+
+
+class PacingState:
+    """One shared scheduling state across training and its independent replays."""
+    def __init__(self):
+        self.delays = {}
+        self.last = {}
+        self.locks = {}
+
+
+class SiteLearningClient(HTTPClient):
+    def __init__(self, *, pacing=None, **kwargs):
+        super().__init__(**kwargs)
+        self.pacing = pacing if pacing is not None else PacingState()
+
+    async def _request_once(self, url):
+        from urllib.robotparser import RobotFileParser
+        key = site_key(str(url))
+        state = self.pacing
+        async def send():
+            try:
+                response = await super(SiteLearningClient, self)._request_once(url)
+            finally:
+                state.last[key] = time.monotonic()
+            if url.path == "/robots.txt" and response.status_code == 200:
+                text = response.content.decode("utf-8-sig",errors="replace")
+                if not text.lstrip().startswith("<"):
+                    robots = RobotFileParser()
+                    robots.parse(text.splitlines())
+                    rate = robots.request_rate(USER_AGENT)
+                    delay = max(float(robots.crawl_delay(USER_AGENT) or 0),
+                                rate.seconds/rate.requests if rate and rate.requests>0 else 0)
+                    # Preserve a more conservative known delay for this
+                    # training session even if a later document changes it.
+                    state.delays[key] = max(delay,state.delays.get(key,0))
+            return response
+        delay = state.delays.get(key,0)
+        if not delay:
+            return await send()
+        lock = state.locks.setdefault(key,asyncio.Lock())
+        async with lock:
+            wait = max(0,delay-(time.monotonic()-state.last.get(key,0)))
+            if wait >= self.deadline-time.monotonic():
+                self.resource_limited = True
+                raise ScanResourceLimit("Publisher crawl delay exceeds remaining learning budget")
+            if wait:
+                await asyncio.sleep(wait)
+            return await send()
 
 
 def target_origin(value):
@@ -129,15 +180,21 @@ def blocked(client,policy):
             or client.rate_limited(policy.root_url) or client.server_failure_seen)
 
 
+def planned_sources(profile):
+    return (*profile.primary_sources,*(s for s in profile.fallback_sources
+                    if "publication:corroboration" in s.coverage_groups))
+
+
 def static_primary(profile):
     """V1 does not freeze date-specific/numbered archive leaves.
 
     A dynamic archive resolver will need its own evidence and replay rules.
     """
-    for source in profile.primary_sources:
+    for source in planned_sources(profile):
         p = urlsplit(source.url)
         if (archive_partition(source.url) is not None
                 or sitemap_sample_family(source.url) is not None
+                or re.search(r"/(?:19|20)\d{2}/\d{1,2}(?:/\d{1,2})?(?:/|$)",p.path)
                 or any(k.lower() in {"date","day","month","year","pageindex","pagenumber","page","offset"}
                        for k,_ in parse_qsl(p.query))):
             return False
@@ -157,7 +214,7 @@ def trace(discovery):
 
 
 @isolated_publication_scan
-async def explore(target,hours,now,*,limits=None,transport=None):
+async def explore(target,hours,now,*,limits=None,transport=None,pacing=None):
     """Dedicated profiler: observe listing candidates before broad structured inventory.
 
     All phases share one hard budget. No template guessing, fabricated IDs,
@@ -167,7 +224,7 @@ async def explore(target,hours,now,*,limits=None,transport=None):
     started = time.monotonic()
     target = target_origin(target)
     budget = limits or TRAIN_LIMITS
-    async with HTTPClient(metrics=metrics,transport=transport,retries=0,**budget) as client:
+    async with SiteLearningClient(metrics=metrics,transport=transport,retries=0,pacing=pacing,**budget) as client:
         home = await discover_homepage(client,target)
         policy = home.policy
         root = policy.root_url
@@ -214,7 +271,7 @@ async def explore(target,hours,now,*,limits=None,transport=None):
 
 
 @isolated_publication_scan
-async def replay(profile,hours,now,*,requested=None,limits=None,transport=None):
+async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,pacing=None):
     """Only compiled sources plus explicit pagination. Never cold-discover."""
     now = clock(now)
     if not 1<=hours<=720 or not profile.learned_window_hours or hours>profile.learned_window_hours:
@@ -229,8 +286,10 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None):
     start = time.monotonic()
     discovery = SourceDiscovery()
     reason = None
-    roots = list(dict.fromkeys([s.url for s in profile.primary_sources]+
-            [s.url for s in profile.fallback_sources if "publication:corroboration" in s.coverage_groups]))
+    roots = list(dict.fromkeys(s.url for s in planned_sources(profile)))
+    # An ordinary learned scan never receives a bigger budget than the
+    # replay used for activation. Caller limits can only narrow it.
+    budget = {k:min(v,(limits or REPLAY_LIMITS).get(k,v)) for k,v in REPLAY_LIMITS.items()}
     # No stale external authorization or timezone configuration is reused.
     zone,calendar = select_publication_settings(root,requested,saved_zone=profile.publication_timezone,
                                              saved_calendar=profile.publication_calendar)
@@ -239,7 +298,7 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None):
         reason = "learned_configuration_changed"
     else:
         bind_publication(root,zone,calendar)
-        async with HTTPClient(metrics=metrics,transport=transport,retries=0,**(limits or REPLAY_LIMITS)) as client:
+        async with SiteLearningClient(metrics=metrics,transport=transport,retries=0,pacing=pacing,**budget) as client:
             policy = await discover_robots(client,root,exact_origin=True)
             await authorize_external_sources(client,policy,approved)
             if policy.root_url!=root or blocked(client,policy):
@@ -249,7 +308,7 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None):
                 reason = "learned_source_policy_changed"
             else:
                 discovery = await discover_sources(client,roots,policy,hours=hours,now=now,
-                    max_sources=(limits or REPLAY_LIMITS)["max_source_documents"],follow_indexes=False,html_profile=profile)
+                    max_sources=budget["max_source_documents"],follow_indexes=False,html_profile=profile)
                 if blocked(client,policy):
                     reason = "learned_access_restricted"
                 elif client.resource_limited:
@@ -314,11 +373,14 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
     if not windows or len(windows)>6 or any(type(h)!=int or not 1<=h<=720 for h in windows):
         raise ValueError("Choose 1–6 learning windows of 1–720 hours")
     path=Path(path or learning_path())
-    reference,metrics,root,zone,calendar,restricted=await explore(target,max(windows),now,limits=train_limits,transport=transport)
+    pacing=PacingState()
+    reference,metrics,root,zone,calendar,restricted=await explore(target,max(windows),now,limits=train_limits,transport=transport,pacing=pacing)
     evidence={"origin":target,"canonical_origin":root,"checked_at":now.isoformat(),
               "reference_metrics":asdict(metrics),"reference_incomplete":bool(reference.truncated or reference.errors),
               "restricted":restricted,"windows":[],"source_observations":len(reference.observations),
-              "source_failures":sum(not o.success for o in reference.observations)}
+              "source_failures":sum(not o.success for o in reference.observations),
+              "failure_status_counts":{str(code):sum(not o.success and o.http_status==code for o in reference.observations)
+                for code in sorted({o.http_status for o in reference.observations if not o.success and o.http_status is not None})}}
     active=[]
     stop=restricted
     for hours in windows:
@@ -341,7 +403,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
         if not static_primary(profile):
             proof["status"]="dynamic_archive_requires_adapter"
             continue
-        result,candidate,reason,horizon=await replay(profile,hours,now,requested=target,transport=transport,limits=replay_limits)
+        result,candidate,reason,horizon=await replay(profile,hours,now,requested=target,transport=transport,limits=replay_limits,pacing=pacing)
         proof.update(assessment(reference,candidate,hours,now))
         proof["replay_metrics"]=asdict(result.report.metrics)
         proof["live_horizon_support"]=horizon
