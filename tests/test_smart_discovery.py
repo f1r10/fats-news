@@ -139,3 +139,43 @@ def test_retry_filter_only_selected_status(tmp_path, monkeypatch):
     monkeypatch.setattr('tools.validate_publishers.scan_one',scan)
     assert main(['--catalog',str(catalog),'--journal',str(journal),'--confirm-authorized','--retry-empty','--retry-status','extraction_failure'])==0
     assert calls==[roots[0]]
+
+
+def test_validation_subset_and_baseline_compare(tmp_path, monkeypatch, capsys):
+    from tools.validate_publishers import compare_journal, select_queue
+    roots = ['https://first.example/', 'https://second.example/', 'https://third.example/']
+    assert select_queue(roots, ['second.example', 'first.example', 'second.example']) == [roots[1], roots[0]]
+    with pytest.raises(ValueError):
+        select_queue(roots, ['unlisted.example'])
+    catalog = tmp_path / 'catalog.json'
+    catalog.write_text(json.dumps({'schema_version': 1, 'queue': roots,
+                                   'sites': {u: {'sources': []} for u in roots}}))
+    baseline = tmp_path / 'baseline.sqlite3'
+    current = tmp_path / 'current.sqlite3'
+    db = connect(baseline)
+    record(db, failure_row(roots[0], 24, 'resource_limit', 10))
+    db.close()
+    calls = []
+
+    def scan(url, args):
+        calls.append(url)
+        row = list(failure_row(url, 24, 'complete', 2))
+        row[5] = 4
+        row[10] = 3
+        return tuple(row)
+
+    monkeypatch.setattr('tools.validate_publishers.scan_one', scan)
+    assert main(['--catalog', str(catalog), '--journal', str(current),
+                 '--baseline-journal', str(baseline), '--site', 'first.example',
+                 '--confirm-authorized']) == 0
+    assert calls == [roots[0]]
+    db = connect(current)
+    report = compare_journal(db, baseline, roots, 24)
+    db.close()
+    assert report['paired_publishers'] == 1
+    assert report['newly_returning_news'] == 1
+    assert report['baseline_resource_limits'] == 1
+    assert report['current_resource_limits'] == 0
+    assert report['median_observed_speedup'] == 5
+    assert report['recall_measured'] is False
+    assert '"comparison"' in capsys.readouterr().out

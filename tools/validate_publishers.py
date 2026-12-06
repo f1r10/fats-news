@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,52 @@ def load_queue(path):
             raise ValueError('Catalog queue contains duplicate or unknown publishers')
         found[key] = value
     return list(found.values())
+
+
+def select_queue(queue, sites):
+    if not sites:
+        return queue
+    by_key = {catalog_key(url): url for url in queue}
+    found = {}
+    for value in sites:
+        key = catalog_key(value if '://' in value else 'https://' + value)
+        if key not in by_key:
+            raise ValueError(f'Publisher is not in this catalog: {key}')
+        found[key] = by_key[key]
+    return list(found.values())
+
+
+def compare_journal(db, baseline_path, queue, hours):
+    """Compare aggregate observations for matched publishers, not URL recall."""
+    keys = {catalog_key(url) for url in queue}
+    sql = ('SELECT publisher,checked_at,status,confirmed,unknown_date,duration_ms,'
+           'http_requests,downloaded_bytes,brain_saved FROM validations WHERE hours=?')
+    path = Path(baseline_path).resolve()
+    with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as baseline:
+        old = {r[0]: r for r in baseline.execute(sql, (hours,)) if r[0] in keys}
+    current = {r[0]: r for r in db.execute(sql, (hours,)) if r[0] in keys}
+    pairs = [(old[k], current[k]) for k in sorted(old.keys() & current.keys())]
+    details = []
+    for before, after in pairs:
+        details.append({'publisher': before[0], 'baseline_checked_at': before[1],
+                        'current_checked_at': after[1], 'baseline_status': before[2],
+                        'current_status': after[2], 'baseline_confirmed': before[3],
+                        'current_confirmed': after[3], 'baseline_ms': round(before[5], 2),
+                        'current_ms': round(after[5], 2), 'baseline_requests': before[6],
+                        'current_requests': after[6], 'baseline_brain_saved': bool(before[8]),
+                        'current_brain_saved': bool(after[8])})
+    speeds = [before[5] / after[5] for before, after in pairs if before[5] > 0 and after[5] > 0]
+    return {'paired_publishers': len(pairs),
+            'newly_returning_news': sum(before[3] == 0 and after[3] > 0 for before, after in pairs),
+            'no_longer_returning_news': sum(before[3] > 0 and after[3] == 0 for before, after in pairs),
+            'baseline_resource_limits': sum(before[2] == 'resource_limit' for before, _ in pairs),
+            'current_resource_limits': sum(after[2] == 'resource_limit' for _, after in pairs),
+            'baseline_requests': sum(before[6] for before, _ in pairs),
+            'current_requests': sum(after[6] for _, after in pairs),
+            'median_observed_speedup': round(statistics.median(speeds), 3) if speeds else None,
+            'recall_measured': False,
+            'caveat': 'Different scan times and publisher states: counts and timing are observational, not recall or causal proof.',
+            'publishers': details}
 
 
 def connect(path):
@@ -155,6 +202,8 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--catalog', type=Path, default=Path('data/publisher-catalog.json'))
     p.add_argument('--journal', type=Path, default=Path('data/publisher-validation.sqlite3'))
+    p.add_argument('--site', action='append', default=[], help='Select an exact catalog publisher by domain or origin; repeat for multiple sites')
+    p.add_argument('--baseline-journal', type=Path, help='Read-only prior validation journal for matched-site aggregate comparison')
     p.add_argument('--hours', type=int, default=24)
     p.add_argument('--workers', type=int, default=3)
     p.add_argument('--limit', type=int, help='Number of previously unattempted publishers to scan')
@@ -179,7 +228,13 @@ def main(argv=None):
     if not args.summary_only and not args.confirm_authorized:
         p.error('Review the catalog and confirm authorized access before live validation')
     try:
-        queue = load_queue(args.catalog)
+        queue = select_queue(load_queue(args.catalog), args.site)
+        if args.baseline_journal:
+            if args.baseline_journal.resolve() == args.journal.resolve():
+                raise ValueError('Baseline and current journal must be different files')
+            # Validate before performing any network work.
+            with sqlite3.connect(args.baseline_journal.resolve().as_uri() + '?mode=ro', uri=True) as baseline:
+                baseline.execute('SELECT publisher, hours, checked_at, status, confirmed, unknown_date, duration_ms, http_requests, downloaded_bytes, brain_saved FROM validations LIMIT 1')
         db = connect(args.journal)
     except (OSError, ValueError, sqlite3.Error) as exc:
         p.error(str(exc))
@@ -205,6 +260,8 @@ def main(argv=None):
                         print(f'{row[0]} | {row[3]} | {row[5]} confirmed | {row[9]:.0f} ms | {row[10]} HTTP', flush=True)
         out = summary(db, queue, args.hours)
         print(json.dumps(out, indent=2), flush=True)
+        if args.baseline_journal:
+            print(json.dumps({'comparison': compare_journal(db, args.baseline_journal, queue, args.hours)}, indent=2), flush=True)
         return 2 if args.require_all and not out['all_publishers_returned_confirmed_urls'] else 0
     finally:
         db.close()
