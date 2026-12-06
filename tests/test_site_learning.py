@@ -138,7 +138,7 @@ async def test_structured_first_does_not_expand_83_ordinary_archives(tmp_path,mo
     path=tmp_path/"study.sqlite3"
     transport=httpx.MockTransport(handler)
     evidence=await train_site(ROOT,(1,24,72),path=path,now=NOW,accept_provisional=True,transport=transport)
-    assert all(w["activated"] for w in evidence["windows"]),evidence
+    assert all(w["activated"] for w in evidence["windows"]),json.dumps(evidence,indent=2)
     assert sum("?page=" in u for u in calls)<12
     assert not any("/home/page/" in u for u in calls)
     assert all(w["replay_metrics"]["http_requests"]==2 for w in evidence["windows"])

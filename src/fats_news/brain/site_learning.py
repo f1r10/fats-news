@@ -22,7 +22,7 @@ from fats_news.brain.coverage import audit_coverage, validate_execution
 from fats_news.brain.patterns import learn_url_patterns
 from fats_news.brain.planner import ExecutionPlan
 from fats_news.brain.store import DEFAULT_DB_PATH, site_key, encode_profile, decode_profile
-from fats_news.brain.temporal import live_horizon_supports, learned_horizon_supports
+from fats_news.brain.temporal import live_horizon_supports, learned_horizon_supports, horizon_supports
 from fats_news.core.client import HTTPClient, ScanResourceLimit
 from fats_news.core.coverage_budget import archive_partition
 from fats_news.core.models import DiscoveryReport, ScanMetrics, ScanMode, SourceKind
@@ -225,7 +225,19 @@ def choose_profile(root,reference,hours,now,metrics,zone,calendar):
     baseline=confirmed_map(reference,hours,now)
     # A structured-only proposal uses actual per-source evidence, not
     # the result of fetching the whole reference again.
-    observations=[o for o in reference.observations if o.kind in STRUCTURED and o.success]
+    # A tiny fresh feed can tie a longer feed on hourly URL count but
+    # cannot establish the requested time boundary. Filter by the actual
+    # learned root horizon before ranking, keeping pagination members.
+    urls={s.url for s in full.sources if s.kind in STRUCTURED
+          and stable_root(s.url) and horizon_supports(s.observed_window_hours,hours)}
+    aliases={o.final_url:o.url for o in reference.observations if o.final_url}
+    for _ in range(len(reference.observations)):
+        added={aliases.get(e.child_url,e.child_url) for e in reference.edges
+               if e.relation=="pagination" and aliases.get(e.parent_url,e.parent_url) in urls}
+        if added<=urls:
+            break
+        urls.update(added)
+    observations=[o for o in reference.observations if o.url in urls and o.kind in STRUCTURED and o.success]
     urls={o.url for o in observations}
     rows={u:reference.source_articles.get(u,[]) for u in urls}
     cheap=replace(reference,observations=observations,source_articles=rows,
