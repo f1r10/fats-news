@@ -189,7 +189,7 @@ def lookup_partial_plan(target,hours,path=None):
     profile=decode_profile(row[1],0)
     proof=json.loads(row[2])
     if (profile.learned_window_hours!=row[0] or not canonical_redirect_allowed(origin,profile.site_url)
-            or proof.get("status")!="partial_saved" or not static_primary(profile)):
+            or proof.get("status")!="partial_saved" or not replayable_profile(profile)):
         raise ValueError("Invalid partial plan")
     return profile,proof
 
@@ -246,6 +246,98 @@ def stable_root(url):
 def static_primary(profile):
     """Never freeze a moving pagination cursor as a reusable root."""
     return bool(profile.primary_sources) and all(stable_root(s.url) for s in planned_sources(profile))
+
+
+def archive_parent(profile,source):
+    """Only an observed dated news-sitemap child of a stable index."""
+    part=archive_partition(source.url)
+    if not part or source.kind!=SourceKind.NEWS_SITEMAP or source.relation!="sitemap_child":
+        return None
+    parent=next((p for p in profile.inventory_sources if p.url==source.parent_url
+                 and p.kind==SourceKind.SITEMAP_INDEX and stable_root(p.url)),None)
+    if parent and urlsplit(parent.url).netloc==urlsplit(source.url).netloc and urlsplit(parent.url).scheme==urlsplit(source.url).scheme:
+        return parent
+    return None
+
+
+def replayable_profile(profile):
+    return bool(profile.primary_sources) and all(stable_root(s.url) or archive_parent(profile,s)
+                                                  for s in planned_sources(profile))
+
+
+async def resolve_archives(profile,client,policy,hours,now):
+    """Resolve moving archive roots from a fresh, explicitly advertised index.
+
+    Date partitions select requests only; article publication timestamps
+    still come from news metadata. No synthesized URLs or frozen cursors.
+    """
+    from fats_news.discovery.sources import fetch_source
+    from fats_news.parsers.registry import ParserRegistry
+    cutoff=now-timedelta(hours=hours)
+    indexes={}
+    replacements={}
+    groups={}
+    diagnostics=[]
+    for source in planned_sources(profile):
+        if stable_root(source.url):
+            continue
+        parent=archive_parent(profile,source)
+        if parent is None or not policy.source_permits(parent.url):
+            raise ValueError("Archive parent unavailable or not permitted")
+        if parent.url not in indexes:
+            if client.reserve_sources(1)==0:
+                raise ValueError("Archive index source budget exhausted")
+            fetched=await fetch_source(client,ParserRegistry(),policy,parent.url,checked_at=now,hours=hours)
+            client.metrics.discovered_sources+=1
+            client.metrics.executed_sources+=1
+            if not fetched.observation.success or fetched.document is None or fetched.document.kind!=SourceKind.SITEMAP_INDEX:
+                raise ValueError("Archive index failed: "+str(fetched.observation.error))
+            indexes[parent.url]=fetched.document
+        family=archive_partition(source.url)[0]
+        members=[]
+        for url in indexes[parent.url].links:
+            part=archive_partition(url)
+            if part and part[0]==family and part[1]<=now and part[2]>cutoff:
+                if not policy.source_permits(url):
+                    raise ValueError("Current archive partition not permitted")
+                members.append(url)
+        members=sorted(set(members))
+        if not members or len(members)>12:
+            raise ValueError("No bounded current advertised archive family")
+        replacements[source.url]=tuple(replace(source,url=u) for u in members)
+        if source.role==PlanRole.PRIMARY:
+            groups.setdefault((parent.url,family),set()).update(members)
+        diagnostics.append({"learned":source.url,"index":parent.url,"current":members})
+    selected={}
+    for source in profile.sources:
+        for item in replacements.get(source.url,(source,)):
+            old=selected.get(item.url)
+            if old is None or item.role==PlanRole.PRIMARY:
+                selected[item.url]=item
+    return replace(profile,sources=tuple(selected.values())),list(groups.values()),diagnostics
+
+
+def archive_live_horizon(profile,discovery,groups,now,hours):
+    if not groups:
+        return live_horizon_supports(profile,discovery,checked_at=now,hours=hours)
+    if discovery.truncated:
+        return False
+    # Each dated family is a single temporal route; checking each monthly
+    # partition independently would reject legitimate boundary crossings.
+    members=set().union(*groups)
+    stable=tuple(s for s in profile.primary_sources if s.url not in members)
+    if stable and not live_horizon_supports(replace(profile,sources=stable),discovery,checked_at=now,hours=hours):
+        return False
+    obs={o.url:o for o in discovery.observations}
+    cutoff=now-timedelta(hours=hours)
+    for group in groups:
+        if any(u not in obs or not obs[u].success for u in group):
+            return False
+        dates=[a.published_at for u in group for a in discovery.source_articles.get(u,())
+               if a.published_at is not None and a.published_at<=now]
+        if not dates or not any(t>=cutoff for t in dates) or not horizon_supports((now-min(dates)).total_seconds()/3600,hours):
+            return False
+    return True
 
 
 STRUCTURED = {SourceKind.RSS,SourceKind.ATOM,SourceKind.NEWS_SITEMAP,SourceKind.JSON_API}
@@ -486,8 +578,8 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
         raise ValueError("Invalid learned article budget")
     if not 1<=hours<=720 or not profile.learned_window_hours or hours>profile.learned_window_hours:
         raise ValueError("Requested hours exceed this learned plan")
-    if not static_primary(profile):
-        raise ValueError("Learned plan contains a dynamic archive route requiring relearning")
+    if not replayable_profile(profile):
+        raise ValueError("Learned plan contains an unsupported dynamic archive route")
     requested = target_origin(requested or profile.site_url)
     root = profile.site_url
     if not canonical_redirect_allowed(requested,root):
@@ -497,6 +589,9 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
     discovery = SourceDiscovery()
     reason = None
     cache=None
+    execution_profile=profile
+    archive_groups=[]
+    archive_resolution=[]
     roots = list(dict.fromkeys(s.url for s in planned_sources(profile)))
     # An ordinary learned scan never receives a bigger budget than the
     # replay used for activation. Caller limits can only narrow it.
@@ -518,25 +613,37 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
             if policy.root_url!=root or blocked(client,policy):
                 reason = "learned_access_restricted"
                 discovery.errors.extend(policy.errors)
-            elif any(not policy.source_permits(u) for u in roots):
-                reason = "learned_source_policy_changed"
             else:
-                if cache_path is not None:
-                    cache=MetadataCache(cache_path,root,zone,calendar,now)
-                    client.metadata_cache=cache
-                discovery = await discover_sources(client,roots,policy,hours=hours,now=now,
-                    max_sources=budget["max_source_documents"],follow_indexes=False,html_profile=profile,
-                    reuse_known_dates=True)
+                try:
+                    if not static_primary(profile):
+                        execution_profile,archive_groups,archive_resolution=await resolve_archives(profile,client,policy,hours,now)
+                    roots=list(dict.fromkeys(s.url for s in planned_sources(execution_profile)))
+                except ValueError as exc:
+                    reason="learned_archive_resolution_failed"
+                    discovery.errors.append(str(exc))
                 if blocked(client,policy):
-                    reason = "learned_access_restricted"
+                    reason="learned_access_restricted"
                 elif client.resource_limited:
-                    reason = "learned_resource_limit"
-                elif cache is not None:
-                    cache.flush()
+                    reason="learned_resource_limit"
+                elif any(not policy.source_permits(u) for u in roots):
+                    reason="learned_source_policy_changed"
+                if reason is None:
+                    if cache_path is not None:
+                        cache=MetadataCache(cache_path,root,zone,calendar,now)
+                        client.metadata_cache=cache
+                    discovery=await discover_sources(client,roots,policy,hours=hours,now=now,
+                        max_sources=budget["max_source_documents"],follow_indexes=False,html_profile=execution_profile,
+                        reuse_known_dates=True)
+                    if blocked(client,policy):
+                        reason="learned_access_restricted"
+                    elif client.resource_limited:
+                        reason="learned_resource_limit"
+                    elif cache is not None:
+                        cache.flush()
     raw_unique=len({a.url for a in discovery.articles})
     discovery=normalize_discovery(discovery,now=now,hours=hours)
     aliases_collapsed=raw_unique-len(discovery.articles)
-    validation = validate_execution(profile,discovery,checked_at=now,hours=hours)
+    validation = validate_execution(execution_profile,discovery,checked_at=now,hours=hours)
     # A legitimate zero in a quiet hour is not by itself a reason to run
     # a discovery crawler. Unknown dates, parser drift and limits are.
     bad = [r for r in validation.reasons if r!="empty_recent_result"]
@@ -550,13 +657,15 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
         bad.append("publication_conflict")
     if bad and reason is None:
         reason = "learned_plan_needs_revalidation"
-    horizon = live_horizon_supports(profile,discovery,checked_at=now,hours=hours)
+    horizon = archive_live_horizon(execution_profile,discovery,archive_groups,now,hours)
     report = DiscoveryReport(root,now,hours,mode=ScanMode.FAST,incomplete=True,
         status=reason or ("learned_results" if any(a.date_status.value=="CONFIRMED" for a in articles) else "learned_no_recent_observed"),
         articles=articles,metrics=metrics,errors=list(discovery.errors),
         discovered_sources=roots,executed_sources=discovery.executed_urls,
         source_trace=trace(discovery),diagnostic_counts={"article_aliases_collapsed":aliases_collapsed,
             "metadata_cache_hits":len(cache.hits) if cache else 0,"metadata_cache_errors":cache.errors if cache else 0})
+    for entry in archive_resolution:
+        report.errors.append("Resolved current archive from "+entry["index"]+": "+", ".join(entry["current"]))
     if cache and cache.hits:
         report.errors.append(f"Reused recent verified metadata for {len(cache.hits)} currently advertised article URLs; coverage remains unverified.")
     if cache and cache.errors:
@@ -656,12 +765,14 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
     active=[]
     partial=[]
     stop=restricted
+    stop_cause="reference_access_or_transport_failure" if restricted else None
     rejected=set()
     for hours in windows:
         proof={"hours":hours,"activated":False}
         evidence["windows"].append(proof)
         if stop:
             proof["status"]="previous_stage_stopped"
+            proof["stop_cause"]=stop_cause
             continue
         profile=choose_profile(root,reference,hours,now,metrics,zone,calendar)
         profile=learn_url_patterns(profile,[a for a in result_articles(reference,hours,now) if a.date_status.value=="CONFIRMED"])
@@ -681,7 +792,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
             if not candidate_profile.primary_sources:
                 proof["status"]="no_verified_recent_source"
                 continue
-            if not static_primary(candidate_profile):
+            if not replayable_profile(candidate_profile):
                 proof["status"]="dynamic_archive_requires_adapter"
                 continue
             result,candidate,reason,horizon=await replay(candidate_profile,hours,now,requested=target,
@@ -710,6 +821,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
             proof["primary_sources"]=attempt["primary_sources"]
             if reason in ("learned_access_restricted","learned_source_policy_changed","learned_configuration_changed","learned_resource_limit"):
                 stop=True
+                stop_cause=reason
                 break
             good=(reason is None and proof["reference_count"]>0 and proof["observed_recall"]>=.99
                   and proof["date_conflicts"]==0 and horizon
@@ -739,6 +851,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
                     proof["optimization_trials"]=trials
                     if halt:
                         stop=True
+                        stop_cause="optimization_stopped"
                         proof["status"]="optimization_stopped"
                         break
                     if optimized is not None:
@@ -833,7 +946,7 @@ async def refresh_site(target,windows=(1,24,72),*,path=None,now=None,transport=N
             row["status"]="site_learning_required"
             continue
         profile,proof=learned
-        if not static_primary(profile):
+        if not replayable_profile(profile):
             row["status"]="dynamic_archive_requires_adapter"
             continue
         key=(profile.site_url,profile.publication_timezone,profile.publication_calendar,
@@ -863,7 +976,7 @@ async def refresh_site(target,windows=(1,24,72),*,path=None,now=None,transport=N
             warnings=result.report.errors[:12])
         if reason in ("learned_access_restricted","learned_source_policy_changed","learned_configuration_changed","learned_resource_limit"):
             stop=True
-        if (not partial_mode and reason is None and horizon and not discovery.edges
+        if (not partial_mode and static_primary(profile) and reason is None and horizon and not discovery.edges
                 and all(s.kind in STRUCTURED and s.pagination_mode is None for s in planned_sources(profile))
                 and all(o.kind in STRUCTURED and o.articles_found==o.dated_articles for o in discovery.observations)):
             snapshots[key]=(hours,discovery)
@@ -938,10 +1051,12 @@ async def batch_sites(targets,windows,*,workers=3,refresh=False,path=None,deep=F
 def compact_batch(evidence):
     return {**{k:v for k,v in evidence.items() if k!="results"},
         "results":[{"origin":r["origin"],**({"error":r["error"]} if "error" in r else {}),
+            **{k:r[k] for k in ("restricted","reference_warnings","source_failures","failure_status_counts") if k in r},
             "windows":[{k:v for k,v in w.items() if k in {
                 "hours","status","healthy","activated","partial","partial_saved","confirmed",
                 "reference_count","replay_count","observed_recall","date_conflicts",
-                "http_requests","duration_ms","metadata_cache_hits","live_horizon_support"}
+                "http_requests","duration_ms","metadata_cache_hits","live_horizon_support",
+                "stop_cause","validation_reasons","replay_warnings","warnings","primary_sources"}
             }|({"http_requests":w["replay_metrics"]["http_requests"],
                 "duration_ms":round(w["replay_metrics"]["duration_ms"],2)} if "replay_metrics" in w else {})
             for w in r["windows"]]} for r in evidence["results"]]}

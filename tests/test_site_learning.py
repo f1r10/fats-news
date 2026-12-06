@@ -587,3 +587,46 @@ async def test_independent_release_gate_rejects_incomplete_reference(tmp_path,mo
     result=await gate.check_site(ROOT,24,path=tmp_path/"db",now=NOW)
     assert result["observed_recall"]==1.0 and not result["pass"]
     assert not result["checks"]["reference_usable"]
+
+
+@pytest.mark.asyncio
+async def test_dynamic_archive_follows_current_advertised_family(tmp_path):
+    from fats_news.brain.site_learning import replay,replayable_profile
+    from fats_news.brain.models import SiteProfile,SourcePlan,PlanRole
+    from fats_news.core.models import SourceKind
+    from datetime import timedelta
+    from xml.sax.saxutils import escape
+    index=ROOT+"sitemap.xml"
+    old=ROOT+"news-202611.xml"
+    current=ROOT+"news-202612.xml"
+    next_month=ROOT+"news-202701.xml"
+    unrelated=ROOT+"sports-202612.xml"
+    calls=[]
+    def handler(req):
+        u=str(req.url)
+        calls.append(u)
+        if u==ROOT+"robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if u==index:
+            return httpx.Response(200,text="<sitemapindex>"+"".join("<sitemap><loc>"+escape(v)+"</loc></sitemap>" for v in [old,current,next_month,unrelated])+"</sitemapindex>")
+        assert u==current
+        rows=[("recent",NOW-timedelta(minutes=20)),("boundary",NOW-timedelta(hours=30))]
+        xml='<urlset xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">'+"".join(
+            f"<url><loc>{ROOT}news/{name}</loc><news:news><news:publication_date>{stamp.isoformat()}</news:publication_date><news:title>{name}</news:title></news:news></url>"
+            for name,stamp in rows)+"</urlset>"
+        return httpx.Response(200,text=xml)
+    profile=SiteProfile(ROOT,learned_window_hours=24,sources=(
+        SourcePlan(old,SourceKind.NEWS_SITEMAP,"news_xml",parent_url=index,relation="sitemap_child"),
+        SourcePlan(index,SourceKind.SITEMAP_INDEX,"sitemap_index",role=PlanRole.INVENTORY)))
+    assert replayable_profile(profile)
+    result,_,reason,horizon=await replay(profile,24,NOW,transport=httpx.MockTransport(handler))
+    assert reason is None and horizon, result.report.errors
+    assert len(result.report.confirmed)==1
+    assert calls==[ROOT+"robots.txt",index,current]
+    assert profile.primary_sources[0].url==old
+
+
+def test_cloudflare_utility_url_is_not_article_candidate():
+    from fats_news.discovery.article_candidates import is_candidate
+    assert not is_candidate(ROOT+"cdn-cgi/l/email-protection",ROOT)
+    assert is_candidate(ROOT+"news/real",ROOT)

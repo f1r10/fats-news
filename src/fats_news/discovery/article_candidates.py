@@ -55,6 +55,7 @@ def is_candidate(url, origin):
 
     return bool(
         path.strip("/")
+        and not path.startswith("/cdn-cgi/")
         and not path.endswith(ASSET_SUFFIXES)
     )
 
