@@ -130,3 +130,41 @@ def test_unknown_date_reasons_do_not_store_raw_values(tmp_path):
                        'no_parseable_publication_evidence': 1,
                        'unresolved_publication_field': 1}
     assert 'opaque-value' not in raw and '06-12-2026 06:45' not in raw
+
+
+@pytest.mark.asyncio
+async def test_multiple_undated_catalog_lists_leave_room_for_other_roots():
+    import httpx
+    from fats_news.core.client import HTTPClient
+    from fats_news.discovery.homepage import AccessPolicy
+    from fats_news.discovery.sources import discover_sources
+    root = 'https://publisher.example.com/'
+    first, second = root+'latest', root+'world'
+    now = datetime(2026, 12, 6, 16, tzinfo=timezone.utc)
+    calls = []
+
+    def handler(req):
+        calls.append(str(req.url))
+        if req.url.path in ('/latest', '/world'):
+            page = int(req.url.params.get('page', '1'))
+            slug = req.url.path.strip('/')
+            return httpx.Response(200, text=(
+                f'<html><body><main><h2><a href="/news/{slug}-{page}">Actual headline {slug} {page}</a></h2>'
+                f'<a rel="next" href="?page={page+1}">Next</a></main></body></html>'),
+                headers={'content-type': 'text/html'})
+        if req.url.path.startswith('/news/'):
+            return httpx.Response(200, text='<html><head><meta property="og:type" content="article">'
+                '<meta property="article:published_time" content="2026-12-06T15:00:00Z">'
+                '</head><h1>Actual article</h1></html>')
+        raise AssertionError(str(req.url))
+
+    async with HTTPClient(transport=httpx.MockTransport(handler), max_source_documents=9) as client:
+        result = await discover_sources(client, [first, second], AccessPolicy(root, allowed=True),
+            now=now, prefer_wordpress=True, html_listing_urls={first, second},
+            early_listing_urls={first, second})
+        assert not client.resource_limited
+    assert {a.url for a in result.articles if a.published_at} == {
+        root+f'news/{slug}-{i}' for slug in ('latest','world') for i in range(1,4)}
+    assert result.pagination_incomplete and result.truncated
+    assert not any('page=4' in url for url in calls)
+    assert any('undated listing pagination deferred' in msg for msg in result.errors)

@@ -231,6 +231,7 @@ async def fetch_source(
     article_request_budget=None,
     defer_html: bool = False,
     explicit_listing: bool = False,
+    early_page_budget: int | None = None,
 ) -> SourceFetch:
 
     started = time.perf_counter()
@@ -533,6 +534,15 @@ async def fetch_source(
             if page_limit < 1:
                 raise ValueError("Invalid pagination depth")
             while next_links:
+                # An undated listing needs article verification more than
+                # another unverified navigation page. Preserve enough of
+                # the shared document budget for other independent roots.
+                # This optimization is only for early catalog discovery.
+                if (early_page_budget is not None and depth >= early_page_budget
+                        and not any(a.published_at is not None for a in document.articles)):
+                    pagination_incomplete = True
+                    warnings.append(f"{url}: undated listing pagination deferred for article verification")
+                    break
                 # Multiple distinct next links are ambiguous; do not guess.
                 if len(next_links) != 1:
                     pagination_incomplete = True
@@ -1284,7 +1294,10 @@ async def discover_sources(
                     html_budget=html_budgets.get(url, 0),
                     article_request_budget=article_request_budget,
                     defer_html=len(active_html) > 1 and url not in early_html,
-                    explicit_listing=url in early_html,
+                    explicit_listing=url in early_html or (
+                        not follow_indexes and url in active_html
+                    ),
+                    early_page_budget=2 if url in early_html and len(early_html) > 1 else None,
                 )
 
         fetched = await asyncio.gather(*(fetch_scheduled(url) for url in batch))
