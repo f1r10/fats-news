@@ -675,3 +675,48 @@ def test_legacy_brain_replay_is_bounded_and_disabled_after_restriction(tmp_path)
     assert lookup_legacy_replay(ROOT,72,{"restricted":False},brain_path=db) is None
     assert lookup_legacy_replay(ROOT,24,{"restricted":True},brain_path=db) is None
     assert lookup_legacy_replay(ROOT,24,{"windows":[{"status":"learned_resource_limit"}]},brain_path=db) is None
+
+
+def test_conflicts_outside_window_do_not_block_but_stay_unknown():
+    from fats_news.brain.site_learning import relevant_conflict,result_articles,assessment
+    from fats_news.discovery.sources import SourceDiscovery
+    from fats_news.core.models import Article
+    from datetime import timedelta
+    a=Article(ROOT+"news/old",metadata={"publication_conflict":True,"publication_candidates":[
+        (NOW-timedelta(hours=30)).isoformat(),(NOW-timedelta(hours=31)).isoformat()]})
+    assert not relevant_conflict(a,24,NOW)
+    assert relevant_conflict(a,72,NOW)
+    assert result_articles(SourceDiscovery(articles=[a]),24,NOW)[0].date_status.value=="UNKNOWN_DATE"
+    b=Article(a.url,published_at=NOW-timedelta(hours=30))
+    assert assessment(SourceDiscovery(articles=[a]),SourceDiscovery(articles=[b]),72,NOW)["date_conflicts"]==1
+
+
+@pytest.mark.asyncio
+async def test_replay_corroborates_conflicting_explicit_dates():
+    from fats_news.brain.site_learning import replay
+    from fats_news.brain.models import SiteProfile,SourcePlan
+    from fats_news.core.models import SourceKind
+    second=ROOT+"second.xml"
+    article=ROOT+"news/recent"
+    calls=[]
+    def handler(req):
+        url=str(req.url)
+        calls.append(url)
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if url==FEED:
+            return httpx.Response(200,text=feed())
+        if url==second:
+            return httpx.Response(200,text=feed().replace("16:30:00","16:35:00"))
+        assert url==article
+        return httpx.Response(200,text='<html><head><meta property="og:type" content="article"><meta property="article:published_time" content="2026-12-06T16:30:00Z"></head><body><h1>Recent story</h1></body></html>')
+    profile=SiteProfile(ROOT,learned_window_hours=24,sources=(
+        SourcePlan(FEED,SourceKind.RSS,"rss"),SourcePlan(second,SourceKind.RSS,"rss")))
+    result,discovery,reason,horizon=await replay(profile,24,NOW,transport=httpx.MockTransport(handler))
+    assert reason is None and horizon,result.report.errors
+    assert article in calls
+    assert result.report.diagnostic_counts["resolved_publication_conflicts"]==1
+    item=next(a for a in result.report.confirmed if a.url==article)
+    assert item.metadata["publication_conflict_resolved"]
+    assert next(a for a in discovery.articles if a.url==article).metadata["publication_conflict"]
+    assert len(result.report.confirmed)==2

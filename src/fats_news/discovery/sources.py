@@ -216,6 +216,9 @@ class SourceDiscovery:
     truncated: bool = False
     pagination_incomplete: bool = False
     authorized_source_roots: tuple[str, ...] = ()
+    # Final report only, set by guarded SITE-LEARN corroboration.
+    # Per-source evidence remains untouched.
+    publication_resolved_articles: list[Article] | None = None
 
 
 async def fetch_source(

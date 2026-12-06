@@ -35,7 +35,7 @@ from fats_news.discovery.homepage import discover_homepage, discover_robots, USE
 from fats_news.discovery.publisher_catalog import catalog_sources
 from fats_news.discovery.sources import SourceDiscovery, discover_sources, sitemap_sample_family
 from fats_news.engine import EngineResult, combine_discoveries
-from fats_news.parsers.dates import classify_articles
+from fats_news.parsers.dates import classify_articles, parse_publication_date
 from fats_news.parsers.merge import merge_articles
 from fats_news.discovery.article_identity import article_identity, normalize_discovery
 from fats_news.discovery.metadata_cache import MetadataCache, metadata_path
@@ -378,8 +378,16 @@ def choose_profile(root,reference,hours,now,metrics,zone,calendar):
     # A tiny fresh feed can tie a longer feed on hourly URL count but
     # cannot establish the requested time boundary. Filter by the actual
     # learned root horizon before ranking, keeping pagination members.
+    families={}
+    for source in full.sources:
+        parent=archive_parent(full,source)
+        if parent:
+            families.setdefault((parent.url,archive_family(source.url)),[]).append(source)
+    family_urls={source.url for members in families.values()
+                 if len(members)<=12 and any(horizon_supports(p.observed_window_hours,hours) for p in members)
+                 for source in members}
     urls={s.url for s in full.sources if s.kind in STRUCTURED
-          and stable_root(s.url) and horizon_supports(s.observed_window_hours,hours)}
+          and ((stable_root(s.url) and horizon_supports(s.observed_window_hours,hours)) or s.url in family_urls)}
     aliases={o.final_url:o.url for o in reference.observations if o.final_url}
     for _ in range(len(reference.observations)):
         added={aliases.get(e.child_url,e.child_url) for e in reference.edges
@@ -390,21 +398,31 @@ def choose_profile(root,reference,hours,now,metrics,zone,calendar):
     observations=[o for o in reference.observations if o.url in urls and o.kind in STRUCTURED and o.success]
     urls={o.url for o in observations}
     rows={u:reference.source_articles.get(u,[]) for u in urls}
+    # Retain observed inventory parents in the temporary compile graph.
+    parent_urls={parent for (parent,family),members in families.items() if any(p.url in urls for p in members)}
+    observations+= [o for o in reference.observations if o.url in parent_urls and o.success]
     cheap=replace(reference,observations=observations,source_articles=rows,
-                  articles=[a for group in rows.values() for a in group])
+                  articles=[a for group in rows.values() for a in group],publication_resolved_articles=None)
     observed=confirmed_map(cheap,hours,now)
     matching=sum(observed.get(u)==stamp for u,stamp in baseline.items())
     # Never omit an observed conflicting date or a required corroborator.
-    no_conflicts=not any(a.metadata.get("publication_conflict") for a in result_articles(reference,hours,now))
+    no_conflicts=not window_conflicts(reference,hours,now)
     selected=full
     if (baseline and matching/len(baseline)>=.99 and all(baseline.get(u)==stamp for u,stamp in observed.items())
             and no_conflicts):
         candidate=compile(cheap)
-        if static_primary(candidate) and learned_horizon_supports(candidate,hours):
+        if replayable_profile(candidate) and all(
+                horizon_supports(p.observed_window_hours,hours) if stable_root(p.url) else p.url in family_urls
+                for p in candidate.primary_sources):
             keys={s.url for s in candidate.sources}
             alternatives=tuple(replace(s,role=PlanRole.FALLBACK) if s.role==PlanRole.PRIMARY else s
                                for s in full.sources if s.url not in keys)
             selected=replace(candidate,sources=candidate.sources+alternatives)
+            if not any(relevant_conflict(a,hours,now) for a in merge_articles(reference.articles)):
+                # All selected dates match; old contradictions do not require
+                # fetching a whole HTML source in a narrower window.
+                selected=replace(selected,sources=tuple(replace(p,coverage_groups=tuple(
+                    g for g in p.coverage_groups if g!="publication:corroboration")) for p in selected.sources))
     return replace(selected,publication_timezone=zone,publication_calendar=calendar)
 
 
@@ -421,7 +439,7 @@ def alternate_profiles(profile,reference,hours,now):
     blindly replaced by an unobserved endpoint.
     """
     baseline=confirmed_map(reference,hours,now)
-    if not baseline or any(a.metadata.get("publication_conflict") for a in result_articles(reference,hours,now)):
+    if not baseline or window_conflicts(reference,hours,now):
         return
     by_url={o.url:o for o in reference.observations}
     aliases={o.final_url:o.url for o in reference.observations if o.final_url}
@@ -493,7 +511,36 @@ def alternate_profiles(profile,reference,hours,now):
 
 
 def result_articles(discovery,hours,now):
-    return classify_articles(merge_articles(discovery.articles),hours=hours,now=now)
+    rows=discovery.publication_resolved_articles
+    return classify_articles(rows if rows is not None else merge_articles(discovery.articles),hours=hours,now=now)
+
+
+def relevant_conflict(article,hours,now):
+    if not article.metadata.get("publication_conflict"):
+        return False
+    dates={stamp for raw in article.metadata.get("publication_candidates",())
+           if (stamp:=parse_publication_date(raw)) is not None}
+    dates.update(stamp for entry in article.metadata.get("publication_evidence",())
+                 if isinstance(entry,dict) and (stamp:=parse_publication_date(entry.get("value"))) is not None)
+    # Unknown conflict ranges remain relevant; known outside-window
+    # contradictions stay UNKNOWN_DATE but do not block this window.
+    return not dates or any(now-timedelta(hours=hours)<=stamp<=now for stamp in dates)
+
+
+def window_conflicts(discovery,hours,now):
+    return [a for a in result_articles(discovery,hours,now) if relevant_conflict(a,hours,now)]
+
+
+async def corroborate(discovery,client,policy,profile,hours,now):
+    from fats_news.discovery.articles import resolve_publication_conflicts
+    rows=merge_articles(discovery.articles)
+    if not any(relevant_conflict(a,hours,now) for a in rows):
+        return
+    # Existing resolver requires an independently fetched article page
+    # with a single explicit timestamp equal to one observed candidate.
+    resolved,errors=await resolve_publication_conflicts(client,policy,profile,rows,checked_at=now,hours=hours)
+    discovery.publication_resolved_articles=resolved
+    discovery.errors.extend(errors)
 
 
 def trace(discovery):
@@ -572,6 +619,10 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
                     reuse_known_dates=True,known_articles=first.articles)
             result=combine_discoveries(first,second)
             result.errors=list(dict.fromkeys(warnings+result.errors))
+        result=normalize_discovery(result,now=now,hours=hours)
+        if not blocked(client,policy) and not client.resource_limited:
+            from fats_news.brain.models import SiteProfile
+            await corroborate(result,client,policy,SiteProfile(root),hours,now)
         restricted = blocked(client,policy) or (not policy.permits(root) and not result.observations)
         result.truncated |= client.resource_limited or restricted
         if client.metadata_cache is not None and not restricted and not client.resource_limited:
@@ -603,6 +654,7 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
     execution_profile=profile
     archive_groups=[]
     archive_resolution=[]
+    aliases_collapsed=0
     roots = list(dict.fromkeys(s.url for s in planned_sources(profile)))
     # An ordinary learned scan never receives a bigger budget than the
     # replay used for activation. Caller limits can only narrow it.
@@ -645,15 +697,17 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
                     discovery=await discover_sources(client,roots,policy,hours=hours,now=now,
                         max_sources=budget["max_source_documents"],follow_indexes=False,html_profile=execution_profile,
                         reuse_known_dates=True)
+                    raw_unique=len({a.url for a in discovery.articles})
+                    discovery=normalize_discovery(discovery,now=now,hours=hours)
+                    aliases_collapsed=raw_unique-len(discovery.articles)
+                    if not blocked(client,policy) and not client.resource_limited:
+                        await corroborate(discovery,client,policy,execution_profile,hours,now)
                     if blocked(client,policy):
                         reason="learned_access_restricted"
                     elif client.resource_limited:
                         reason="learned_resource_limit"
                     elif cache is not None:
                         cache.flush()
-    raw_unique=len({a.url for a in discovery.articles})
-    discovery=normalize_discovery(discovery,now=now,hours=hours)
-    aliases_collapsed=raw_unique-len(discovery.articles)
     validation = validate_execution(execution_profile,discovery,checked_at=now,hours=hours)
     # A legitimate zero in a quiet hour is not by itself a reason to run
     # a discovery crawler. Unknown dates, parser drift and limits are.
@@ -664,7 +718,8 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
     if discovery.pagination_incomplete:
         bad.append("pagination_incomplete")
     articles = result_articles(discovery,hours,now)
-    if any(a.metadata.get("publication_conflict") for a in articles):
+    conflicts=[a for a in articles if relevant_conflict(a,hours,now)]
+    if conflicts:
         bad.append("publication_conflict")
     if bad and reason is None:
         reason = "learned_plan_needs_revalidation"
@@ -674,14 +729,18 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
         articles=articles,metrics=metrics,errors=list(discovery.errors),
         discovered_sources=roots,executed_sources=discovery.executed_urls,
         source_trace=trace(discovery),diagnostic_counts={"article_aliases_collapsed":aliases_collapsed,
-            "metadata_cache_hits":len(cache.hits) if cache else 0,"metadata_cache_errors":cache.errors if cache else 0})
-    for entry in archive_resolution:
-        report.errors.append("Resolved current archive from "+entry["index"]+": "+", ".join(entry["current"]))
+            "metadata_cache_hits":len(cache.hits) if cache else 0,"metadata_cache_errors":cache.errors if cache else 0,
+            "window_publication_conflicts":len(conflicts),
+            "resolved_publication_conflicts":sum(bool(a.metadata.get("publication_conflict_resolved")) for a in articles)})
+    for message in dict.fromkeys("Resolved current archive from "+entry["index"]+": "+", ".join(entry["current"]) for entry in archive_resolution):
+        report.errors.append(message)
     if cache and cache.hits:
         report.errors.append(f"Reused recent verified metadata for {len(cache.hits)} currently advertised article URLs; coverage remains unverified.")
     if cache and cache.errors:
         report.errors.append("Metadata cache unavailable; live verification continued.")
     if reason:
+        if bad:
+            report.errors.append("Execution validation: "+", ".join(dict.fromkeys(bad)))
         report.errors.append("Run site-learn to revalidate this plan; no broad discovery was started.")
     if not horizon:
         report.errors.append("Current source time horizon does not independently establish the full requested window.")
@@ -704,12 +763,21 @@ def assessment(reference,candidate,hours,now):
     conflicts = sum(before[u]!=after[u] for u in shared)
     # Compare only observed, deduplicated and classified reference results.
     # An incomplete reference never becomes a usable coverage audit.
-    audit = audit_coverage(reference=reference,candidate=candidate,checked_at=now,hours=hours)
+    # Strict coverage comparisons use final adjudicated article rows,
+    # but retain original source observations and completeness flags.
+    audit = audit_coverage(reference=replace(reference,articles=result_articles(reference,hours,now)),
+        candidate=replace(candidate,articles=result_articles(candidate,hours,now)),checked_at=now,hours=hours)
+    reference_conflicts=window_conflicts(reference,hours,now)
+    # Never silently promote a reference conflict by dropping its source.
+    promoted=sum(article_identity(a.url) in after for a in reference_conflicts)
+    conflicts+=promoted
     return {"reference_count":len(before),"replay_count":len(after),
             "matched":len(shared),"missing":len(before.keys()-after.keys()),
             "date_conflicts":conflicts,
+            "reference_unresolved_conflicts":len(reference_conflicts),
+            "replay_unresolved_conflicts":len(window_conflicts(candidate,hours,now)),
             "observed_recall":len(shared)/len(before) if before else None,
-            "reference_usable":audit.usable,"audit_passed":audit.usable and audit.passed,
+            "reference_usable":audit.usable,"audit_passed":audit.usable and audit.passed and not promoted and not window_conflicts(candidate,hours,now),
             "audit_reasons":list(audit.reasons)}
 
 
@@ -731,7 +799,7 @@ async def optimize_article_budget(profile,reference,baseline,hours,now,*,target,
         preserved=sum(current.get(u)==stamp for u,stamp in baseline_dates.items())/len(baseline_dates) if baseline_dates else 0
         accepted=(reason is None and horizon and measured["observed_recall"] is not None
                   and measured["observed_recall"]>=.99 and measured["date_conflicts"]==0
-                  and preserved>=.99 and not any(a.metadata.get("publication_conflict") for a in result.report.articles))
+                  and preserved>=.99 and not any(relevant_conflict(a,hours,now) for a in result.report.articles))
         trials.append({"article_budget":cap,"accepted":accepted,"status":reason or "replay_evaluated",
                        "confirmed":len(current),"reference_recall":measured["observed_recall"],
                        "baseline_preserved":preserved,"http_requests":result.report.metrics.http_requests,
@@ -815,12 +883,16 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
                      "date_conflicts":evaluated["date_conflicts"],
                      "live_horizon_support":horizon,
                      "http_requests":result.report.metrics.http_requests,
-                     "validation_reasons":list(result.validation.reasons if result.validation else ())}
+                     "validation_reasons":list(result.validation.reasons if result.validation else ()),
+                     "execution_reasons":list(result.reasons),
+                     "executed_roots":list(result.report.discovered_sources)}
             attempts.append(attempt)
             proof.update(evaluated)
             proof["replay_metrics"]=asdict(result.report.metrics)
             proof["live_horizon_support"]=horizon
             proof["validation_reasons"]=attempt["validation_reasons"]
+            proof["execution_reasons"]=attempt["execution_reasons"]
+            proof["executed_roots"]=attempt["executed_roots"]
             proof["replay_warnings"]=result.report.errors[:20]
             proof["status"]=attempt["status"]
             proof["source_roles"]={role:sum(s.role.value==role for s in candidate_profile.sources)
@@ -836,13 +908,13 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
                 break
             good=(reason is None and proof["reference_count"]>0 and proof["observed_recall"]>=.99
                   and proof["date_conflicts"]==0 and horizon
-                  and not any(a.metadata.get("publication_conflict") for a in result.report.articles))
+                  and not any(relevant_conflict(a,hours,now) for a in result.report.articles))
             # Return usable confirmed news even if live rotation or limited
             # pagination prevents activation. Keep this in a distinct table,
             # only under explicit --accept-provisional. No fabricated dates.
             valid_reasons=set(attempt["validation_reasons"])
             if (accept_provisional and result.report.confirmed and proof["date_conflicts"]==0
-                    and not any(a.metadata.get("publication_conflict") for a in result.report.articles)
+                    and not any(relevant_conflict(a,hours,now) for a in result.report.articles)
                     and reason in (None,"learned_plan_needs_revalidation")
                     and valid_reasons <= {"source_budget_exhausted"}
                     and not (result.validation.failed_sources or result.validation.missing_sources
@@ -1095,7 +1167,8 @@ def compact_batch(evidence):
                 "hours","status","healthy","activated","partial","partial_saved","confirmed",
                 "reference_count","replay_count","observed_recall","date_conflicts",
                 "http_requests","duration_ms","metadata_cache_hits","live_horizon_support",
-                "stop_cause","validation_reasons","replay_warnings","warnings","primary_sources"}
+                "stop_cause","validation_reasons","replay_warnings","warnings","primary_sources",
+                "execution_reasons","executed_roots","reference_unresolved_conflicts","replay_unresolved_conflicts"}
             }|({"http_requests":w["replay_metrics"]["http_requests"],
                 "duration_ms":round(w["replay_metrics"]["duration_ms"],2)} if "replay_metrics" in w else {})
             for w in r["windows"]]} for r in evidence["results"]]}
