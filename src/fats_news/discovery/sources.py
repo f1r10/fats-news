@@ -1416,7 +1416,7 @@ async def discover_sources(
                 document.articles
             )
 
-            if reserve_recovery and prefer_wordpress and follow_indexes:
+            if (reserve_recovery and prefer_wordpress and follow_indexes) or not follow_indexes:
                 # A news sitemap or feed explicitly advertises articles.
                 # Ordinary maps qualify only as live scheduling candidates,
                 # never as evidence of publication time.
@@ -1555,11 +1555,13 @@ async def discover_sources(
             observation.newest_published_at = max(dates, default=None)
             observation.recent_articles = len({a.url for a in combined if a.published_at is not None
                 and checked_at - timedelta(hours=hours) <= a.published_at <= checked_at})
-            # Mark as HTML extraction strategy so a learned route replays
-            # article verification, rather than only the original XML map.
-            observation.kind = SourceKind.HTML_LISTING
-            observation.structure_signature = "html_listing:v1:" + document.kind.value
-            observation.parser_id = "html_listing"
+            # Sitemap verification can replay through the existing HTML
+            # extraction route. Keep feed/API parser identity and pagination;
+            # warm source execution also checks their undated candidates.
+            if document.kind in {SourceKind.NEWS_SITEMAP, SourceKind.URL_SITEMAP}:
+                observation.kind = SourceKind.HTML_LISTING
+                observation.structure_signature = "html_listing:v1:" + document.kind.value
+                observation.parser_id = "html_listing"
 
     if html_cohort and article_request_budget is not None and not client.resource_limited and not client.access_blocked(policy.root_url) and not client.rate_limited(policy.root_url) and not client.server_blocked(policy.root_url):
         from fats_news.discovery.articles import extract_article_cohort

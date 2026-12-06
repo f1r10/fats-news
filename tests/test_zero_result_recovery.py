@@ -338,3 +338,36 @@ async def test_live_undated_sitemaps_get_balanced_article_verification(monkeypat
     assert sum('/local/story-' in url for url in calls) == 2
     assert all(o.kind.value == 'html_listing' and o.recent_articles == 2 for o in result.observations)
     assert any('structured article verification' in msg for msg in result.errors)
+
+
+@pytest.mark.asyncio
+async def test_feed_recovery_replays_with_original_parser_and_pagination(monkeypatch):
+    import httpx
+    from fats_news.core.client import HTTPClient
+    from fats_news.discovery.homepage import AccessPolicy
+    from fats_news.discovery.sources import discover_sources
+    root = 'https://publisher.example.com/'
+    feed = root+'rss.xml'
+    article = root+'news/story'
+    now = datetime(2026,12,6,16,tzinfo=timezone.utc)
+    monkeypatch.setenv('FAST_NEWS_MAX_ARTICLE_REQUESTS','4')
+    calls = []
+
+    def handler(req):
+        calls.append(str(req.url))
+        if str(req.url) == feed:
+            return httpx.Response(200, text=f'<rss><channel><item><title>News</title><link>{article}</link></item></channel></rss>')
+        if str(req.url) == article:
+            return httpx.Response(200,text='<html><head><meta property="og:type" content="article">'
+                '<meta property="article:published_time" content="2026-12-06T15:00:00Z">'
+                '</head><h1>Actual article</h1></html>')
+        raise AssertionError(str(req.url))
+    for cold in (True, False):
+        calls.clear()
+        async with HTTPClient(transport=httpx.MockTransport(handler)) as client:
+            result = await discover_sources(client,[feed],AccessPolicy(root,allowed=True),
+                now=now,follow_indexes=cold,prefer_wordpress=cold,reserve_recovery=cold)
+        assert calls == [feed, article]
+        assert result.observations[0].parser_id == 'rss'
+        assert result.observations[0].recent_articles == 1
+        assert any(a.published_at for a in result.articles)
