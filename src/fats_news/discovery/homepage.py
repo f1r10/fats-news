@@ -851,4 +851,17 @@ async def discover_homepage(
             if result.policy.permits(endpoint):
                 result.feed_urls=unique_urls(result.feed_urls+[endpoint])
                 result.candidate_urls=unique_urls(result.candidate_urls+[endpoint])
+    # Reviewed publisher-owned RSS endpoint, not advertised by the current
+    # homepage. A hint only: ordinary robots checks and parsing still apply.
+    # Do not replace working advertised feeds or probe after access denial.
+    if (not result.feed_urls and result.policy.root_url=="https://www.gazeta.ru/"
+            and result.policy.allowed and not client.resource_limited
+            and not client.access_denial_seen and not client.server_failure_seen
+            and not client.access_blocked(result.policy.root_url)
+            and not client.rate_limited(result.policy.root_url)):
+        endpoint="https://www.gazeta.ru/export/rss/first.xml"
+        if result.policy.permits(endpoint):
+            result.feed_urls.append(endpoint)
+            result.candidate_urls=unique_urls(result.candidate_urls+[endpoint])
+            result.errors.append("Using reviewed publisher RSS endpoint; coverage provisional")
     return result

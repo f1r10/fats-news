@@ -261,6 +261,8 @@ async def scan_approved_feeds(target, hours, endpoints, *, now=None, transport=N
                 endpoints=list(dict.fromkeys(u for u in home.feed_urls if policy.permits(u)))[:FEED_LIMIT]
                 policies[canonical_root(policy.root_url)]=policy
             report.discovered_sources=list(endpoints)
+            if not endpoints and report.status!="feed_access_restricted" and not client.resource_limited:
+                report.errors.append("No permitted advertised or reviewed RSS endpoints found; this is not evidence of zero published articles.")
             # Advertised same-origin URLs are not externally approved roots.
             report.authorized_source_roots=[]
         for url in endpoints:
@@ -334,6 +336,9 @@ async def scan_approved_feeds(target, hours, endpoints, *, now=None, transport=N
     report.articles.sort(key=lambda a: (a.published_at or datetime.min.replace(tzinfo=timezone.utc), a.url), reverse=True)
     if report.status not in ('resource_limit','feed_access_restricted'):
         report.status = 'feed_results' if report.confirmed else 'feed_no_confirmed' if report.executed_sources else 'feed_unavailable'
+    if discover_directory and report.executed_sources and not report.confirmed:
+        if report.articles and all(a.date_status.value=="OUT_OF_RANGE" for a in report.articles):
+            report.errors.append("All returned feed articles predate the requested window; the feed snapshot may be stale.")
     report.metrics.discovered_sources = len(endpoints)
     report.metrics.duration_ms = (time.perf_counter() - started) * 1000
     return report

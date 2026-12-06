@@ -308,3 +308,31 @@ async def test_feed_directory_preserves_results_and_stops_on_429():
     assert calls==["/robots.txt","/","/rss","/rss/feed/1/news","/rss/feed/2/news"]
     assert report.metrics.http_requests==5
     assert report.authorized_source_roots==[]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed",[True,False])
+async def test_reviewed_gazeta_feed_only_when_robots_permit(allowed):
+    target="https://www.gazeta.ru/"
+    endpoint=target+"export/rss/first.xml"
+    calls=[]
+    def handler(req):
+        calls.append(str(req.url))
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\n"+("Allow: /" if allowed else "Disallow: /export/"))
+        if req.url.path=="/":
+            return httpx.Response(200,text="<html><body>News</body></html>")
+        if str(req.url)==endpoint and allowed:
+            return httpx.Response(200,content=('<?xml version="1.0" encoding="windows-1251"?><rss><channel>'
+                '<item><title>Новости</title><link>http://www.gazeta.ru/news/1.shtml</link>'
+                '<pubDate>Sun, 06 Dec 2026 23:30:18 +0300</pubDate></item></channel></rss>').encode("cp1251"))
+        pytest.fail("Unexpected request: "+str(req.url))
+    report=await scan_approved_feeds(target,24,[],now=datetime(2026,12,6,20,35,tzinfo=timezone.utc),
+        transport=httpx.MockTransport(handler),discover_directory=True)
+    assert len(report.confirmed)==int(allowed)
+    assert (endpoint in calls)==allowed
+    assert report.incomplete and report.coverage_status=="unverified"
+    if allowed:
+        assert report.confirmed[0].published_at==datetime(2026,12,6,20,30,18,tzinfo=timezone.utc)
+    else:
+        assert any("No permitted" in warning for warning in report.errors)
