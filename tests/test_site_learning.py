@@ -149,3 +149,43 @@ def test_numbered_html_cursor_is_not_stable():
     from fats_news.brain.site_learning import stable_root
     assert not stable_root(ROOT+"home/page/105316")
     assert stable_root(FEED)
+
+
+@pytest.mark.asyncio
+async def test_failed_primary_switches_to_observed_alternate(tmp_path,monkeypatch):
+    from fats_news.brain import site_learning as sl
+    from fats_news.core.models import SourceKind, ScanMetrics, Article
+    from fats_news.discovery.sources import SourceDiscovery, SourceObservation
+    from fats_news.brain.models import SiteProfile, SourcePlan, PlanRole
+    from dataclasses import replace
+    backup=ROOT+"backup.rss"
+    rows=[Article(ROOT+"news/recent",published_at=datetime(2026,12,6,16,30,tzinfo=timezone.utc)),
+          Article(ROOT+"news/old",published_at=datetime(2026,12,1,12,tzinfo=timezone.utc))]
+    observations=[SourceObservation(url=u,success=True,kind=SourceKind.RSS,parser_id="rss",
+                     parser_version=1,articles_found=2,dated_articles=2,recent_articles=1,duration_ms=ms)
+                  for u,ms in [(FEED,1),(backup,50)]]
+    ref=SourceDiscovery(articles=rows,observations=observations,source_articles={FEED:rows,backup:rows})
+    async def explore(*args,**kwargs):
+        return ref,ScanMetrics(),ROOT,None,None,False
+    monkeypatch.setattr(sl,"explore",explore)
+    profile=SiteProfile(ROOT,learned_window_hours=24,sources=(
+        SourcePlan(FEED,SourceKind.RSS,"rss",role=PlanRole.PRIMARY,observed_window_hours=125,date_quality=1),
+        SourcePlan(backup,SourceKind.RSS,"rss",role=PlanRole.FALLBACK,observed_window_hours=125,date_quality=1)))
+    monkeypatch.setattr(sl,"choose_profile",lambda *a:profile)
+    calls=[]
+    def handler(req):
+        calls.append(str(req.url))
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if str(req.url)==FEED:
+            return httpx.Response(404)
+        assert str(req.url)==backup
+        return httpx.Response(200,text="<rss><channel><item><title>recent</title><link>"+ROOT+"news/recent</link><pubDate>Sun, 06 Dec 2026 16:30:00 GMT</pubDate></item><item><title>old</title><link>"+ROOT+"news/old</link><pubDate>Tue, 01 Dec 2026 12:00:00 GMT</pubDate></item></channel></rss>")
+    db=tmp_path/"study.sqlite3"
+    evidence=await train_site(ROOT,(24,),path=db,now=NOW,accept_provisional=True,transport=httpx.MockTransport(handler))
+    assert evidence["windows"][0]["activated"],json.dumps(evidence,indent=2)
+    assert evidence["windows"][0]["primary_sources"]==[backup]
+    assert len(evidence["windows"][0]["attempts"])==2
+    assert calls.count(FEED)==1 and calls.count(backup)==1
+    plan,_=lookup_plan(ROOT,24,db)
+    assert [s.url for s in plan[0].primary_sources]==[backup]

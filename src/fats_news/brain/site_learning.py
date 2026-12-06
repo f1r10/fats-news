@@ -258,6 +258,90 @@ def choose_profile(root,reference,hours,now,metrics,zone,calendar):
     return replace(selected,publication_timezone=zone,publication_calendar=calendar)
 
 
+def replay_key(profile):
+    return tuple((s.url,s.kind,s.parser_id,s.parser_version,s.structure_signature)
+                 for s in planned_sources(profile))
+
+
+def alternate_profiles(profile,reference,hours,now):
+    """Generate bounded substitutes from observed source cohorts only.
+
+    Each alternative must match the reference dates, meet the same recall
+    floor and establish a historical horizon. A failed source is never
+    blindly replaced by an unobserved endpoint.
+    """
+    baseline=confirmed_map(reference,hours,now)
+    if not baseline or any(a.metadata.get("publication_conflict") for a in result_articles(reference,hours,now)):
+        return
+    by_url={o.url:o for o in reference.observations}
+    aliases={o.final_url:o.url for o in reference.observations if o.final_url}
+    edges={}
+    for e in reference.edges:
+        if e.relation=="pagination":
+            edges.setdefault(aliases.get(e.parent_url,e.parent_url),set()).add(aliases.get(e.child_url,e.child_url))
+    eligible=[]
+    for source in profile.sources:
+        if (source.role not in (PlanRole.PRIMARY,PlanRole.FALLBACK)
+                or not stable_root(source.url)
+                or not horizon_supports(source.observed_window_hours,hours)
+                or source.date_quality<.9):
+            continue
+        members=set()
+        pending=[source.url]
+        while pending:
+            u=pending.pop()
+            if u in members:
+                continue
+            members.add(u)
+            pending.extend(edges.get(u,()))
+        if any(u not in by_url or not by_url[u].success for u in members):
+            continue
+        subset=SourceDiscovery(articles=[a for u in members for a in reference.source_articles.get(u,())])
+        dates=confirmed_map(subset,hours,now)
+        if dates and all(baseline.get(u)==stamp for u,stamp in dates.items()):
+            eligible.append((source,dates))
+    # Independent source paths, then replacements for an original root.
+    # Only a few proposals are needed; never search the powerset of a site.
+    eligible.sort(key=lambda pair:(pair[0].kind not in STRUCTURED,pair[0].mean_latency_ms,pair[0].url))
+    primary={s.url for s in profile.primary_sources}
+    alternatives=[]
+    seen={replay_key(profile)}
+    def propose(selected):
+        keys={s.url for s in selected}
+        dates={u:stamp for s,rows in eligible if s.url in keys for u,stamp in rows.items()}
+        if len(dates)/len(baseline)<.99:
+            return
+        # Preserve any source explicitly needed to corroborate dates.
+        sources=tuple(replace(s,role=PlanRole.PRIMARY if s.url in keys else PlanRole.FALLBACK)
+                      if s.role in (PlanRole.PRIMARY,PlanRole.FALLBACK) else s for s in profile.sources)
+        candidate=replace(profile,sources=sources)
+        key=replay_key(candidate)
+        if key not in seen and static_primary(candidate) and learned_horizon_supports(candidate,hours):
+            seen.add(key)
+            alternatives.append(candidate)
+    for source,dates in eligible:
+        if len(dates)/len(baseline)>=.99:
+            propose([source])
+            if len(alternatives)>=3:
+                return alternatives
+    for excluded in sorted(primary)[:6]:
+        selected=[]
+        covered=set()
+        remaining=[(s,rows) for s,rows in eligible if s.url!=excluded]
+        while remaining and len(covered)/len(baseline)<.99:
+            remaining.sort(key=lambda pair:(-len(pair[1].keys()-covered)/max(pair[0].mean_latency_ms,1),
+                                            pair[0].kind not in STRUCTURED,pair[0].url))
+            source,rows=remaining.pop(0)
+            if not rows.keys()-covered:
+                break
+            selected.append(source)
+            covered.update(rows)
+        propose(selected)
+        if len(alternatives)>=3:
+            break
+    return alternatives
+
+
 def result_articles(discovery,hours,now):
     return classify_articles(merge_articles(discovery.articles),hours=hours,now=now)
 
@@ -271,7 +355,7 @@ def trace(discovery):
 
 
 @isolated_publication_scan
-async def explore(target,hours,now,*,limits=None,transport=None,pacing=None):
+async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prior_sources=()):
     """Dedicated profiler: evaluate cheap structured sources before costly HTML.
 
     All phases share one hard budget. No template guessing, fabricated IDs,
@@ -309,7 +393,8 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None):
             roots = [u for u in roots if policy.permits(u) and stable_root(u)][:6]
             # Explicit feed and news-sitemap advertisements are valuable
             # even when a large generic inventory appears first.
-            preferred=list(dict.fromkeys(list(policy.authorized_source_roots)+home.feed_urls+[
+            remembered=[u for u in prior_sources if stable_root(u) and policy.in_scope(u) and policy.permits(u)]
+            preferred=list(dict.fromkeys(list(policy.authorized_source_roots)+home.feed_urls+remembered+[
                 u for u in structured+home.candidate_urls
                 if re.search(r"(?:news|rss|atom|feed)",urlsplit(u).path,re.I)
                 and stable_root(u)]))
@@ -440,10 +525,21 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
         raise ValueError("Choose 1–6 learning windows of 1–720 hours")
     path=Path(path or learning_path())
     pacing=PacingState()
-    reference,metrics,root,zone,calendar,restricted=await explore(target,max(windows),now,limits=train_limits,transport=transport,pacing=pacing)
+    _,prior=lookup_plan(target,1,path)
+    # Successful reusable structured roots are hints, not permanent bans
+    # on other sources. No raw article rows are kept between studies.
+    remembered=tuple(dict.fromkeys(x["url"] for x in (prior or {}).get("source_memory",[])
+                  if x.get("success") and x.get("kind") in {k.value for k in STRUCTURED}
+                  and isinstance(x.get("url"),str)))[:16]
+    reference,metrics,root,zone,calendar,restricted=await explore(target,max(windows),now,limits=train_limits,transport=transport,pacing=pacing,prior_sources=remembered)
     evidence={"origin":target,"canonical_origin":root,"checked_at":now.isoformat(),
               "reference_metrics":asdict(metrics),"reference_incomplete":bool(reference.truncated or reference.errors),
               "restricted":restricted,"windows":[],"source_observations":len(reference.observations),
+              "remembered_source_count":len(remembered),
+              "source_memory":[{"url":o.url,"kind":o.kind.value,"success":o.success,
+                                "dated":o.dated_articles,"recent":o.recent_articles,
+                                "ms":round(o.duration_ms,2),"http_status":o.http_status}
+                               for o in reference.observations if stable_root(o.url)][:120],
               "source_failures":sum(not o.success for o in reference.observations),
               "failure_status_counts":{str(code):sum(not o.success and o.http_status==code for o in reference.observations)
                 for code in sorted({o.http_status for o in reference.observations if not o.success and o.http_status is not None})}}
@@ -453,42 +549,68 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
         proof={"hours":hours,"activated":False}
         evidence["windows"].append(proof)
         if stop:
-            proof["status"]="access_restricted"
+            proof["status"]="previous_stage_stopped"
             continue
         profile=choose_profile(root,reference,hours,now,metrics,zone,calendar)
         profile=learn_url_patterns(profile,[a for a in result_articles(reference,hours,now) if a.date_status.value=="CONFIRMED"])
-        proof["source_roles"]={role:sum(s.role.value==role for s in profile.sources)
-                              for role in ("primary","fallback","inventory","exploration")}
-        excluded=[{"url":s.url,"role":s.role.value}
-            for s in profile.sources if s.role.value!="primary" and "publication:corroboration" not in s.coverage_groups]
-        proof["excluded_source_count"]=len(excluded)
-        proof["excluded_from_normal_scan"]=excluded[:12]
-        proof["primary_sources"]=[s.url for s in profile.primary_sources]
-        if not profile.primary_sources:
-            proof["status"]="no_verified_recent_source"
-            continue
-        if not static_primary(profile):
-            proof["status"]="dynamic_archive_requires_adapter"
-            continue
-        result,candidate,reason,horizon=await replay(profile,hours,now,requested=target,transport=transport,limits=replay_limits,pacing=pacing)
-        proof.update(assessment(reference,candidate,hours,now))
-        proof["replay_metrics"]=asdict(result.report.metrics)
-        proof["live_horizon_support"]=horizon
-        proof["validation_reasons"]=list(result.validation.reasons if result.validation else ())
-        proof["replay_warnings"]=result.report.errors[:20]
-        proof["status"]=reason or "replay_evaluated"
-        if reason=="learned_access_restricted":
-            stop=True
-        # A weak reference may support an explicitly accepted *provisional*
-        # route, but it never earns a reference-audit claim. A wide window
-        # must show live temporal support in both activation modes.
-        good=(reason is None and proof["reference_count"]>0 and proof["observed_recall"]>=.99
-              and proof["date_conflicts"]==0 and horizon
-              and not any(a.metadata.get("publication_conflict") for a in result.report.articles))
-        if good and (proof["audit_passed"] or accept_provisional):
-            proof["activated"]=True
-            proof["status"]="observed_reference_validated" if proof["audit_passed"] else "provisional_activated"
-            active.append((hours,profile,dict(proof)))
+        alternatives=alternate_profiles(profile,reference,hours,now) or []
+        attempts=[]
+        proof["attempts"]=attempts
+        # At most two independent replays per window. Avoid repeating a
+        # failed request after access restrictions or hard resource limits.
+        proposals=[profile]+alternatives
+        rejected=set()
+        for candidate_profile in proposals:
+            if len(attempts)>=2:
+                break
+            if rejected.intersection(s.url for s in planned_sources(candidate_profile)):
+                continue
+            if not candidate_profile.primary_sources:
+                proof["status"]="no_verified_recent_source"
+                continue
+            if not static_primary(candidate_profile):
+                proof["status"]="dynamic_archive_requires_adapter"
+                continue
+            result,candidate,reason,horizon=await replay(candidate_profile,hours,now,requested=target,
+                transport=transport,limits=replay_limits,pacing=pacing)
+            evaluated=assessment(reference,candidate,hours,now)
+            attempt={"primary_sources":[s.url for s in candidate_profile.primary_sources],
+                     "status":reason or "replay_evaluated",
+                     "observed_recall":evaluated["observed_recall"],
+                     "date_conflicts":evaluated["date_conflicts"],
+                     "live_horizon_support":horizon,
+                     "http_requests":result.report.metrics.http_requests,
+                     "validation_reasons":list(result.validation.reasons if result.validation else ())}
+            attempts.append(attempt)
+            proof.update(evaluated)
+            proof["replay_metrics"]=asdict(result.report.metrics)
+            proof["live_horizon_support"]=horizon
+            proof["validation_reasons"]=attempt["validation_reasons"]
+            proof["replay_warnings"]=result.report.errors[:20]
+            proof["status"]=attempt["status"]
+            proof["source_roles"]={role:sum(s.role.value==role for s in candidate_profile.sources)
+                                  for role in ("primary","fallback","inventory","exploration")}
+            excluded=[{"url":s.url,"role":s.role.value} for s in candidate_profile.sources
+                      if s.role.value!="primary" and "publication:corroboration" not in s.coverage_groups]
+            proof["excluded_source_count"]=len(excluded)
+            proof["excluded_from_normal_scan"]=excluded[:12]
+            proof["primary_sources"]=attempt["primary_sources"]
+            if reason in ("learned_access_restricted","learned_source_policy_changed","learned_configuration_changed","learned_resource_limit"):
+                stop=True
+                break
+            good=(reason is None and proof["reference_count"]>0 and proof["observed_recall"]>=.99
+                  and proof["date_conflicts"]==0 and horizon
+                  and not any(a.metadata.get("publication_conflict") for a in result.report.articles))
+            if good and (proof["audit_passed"] or accept_provisional):
+                proof["activated"]=True
+                proof["status"]="observed_reference_validated" if proof["audit_passed"] else "provisional_activated"
+                active.append((hours,candidate_profile,dict(proof)))
+                break
+            # Only try a distinct proposal if it omits failed/changed
+            # primary roots. Pure horizon failures can try another cohort.
+            failed=set(result.validation.failed_sources+result.validation.missing_sources+result.validation.changed_sources) if result.validation else set()
+            if failed:
+                rejected.update(failed)
     persist_study(path,target,now,evidence,active)
     return evidence
 
