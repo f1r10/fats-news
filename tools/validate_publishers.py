@@ -117,19 +117,45 @@ def failure_row(url, hours, status, elapsed):
             'UNKNOWN', 0, 0, 1, 'unverified', elapsed * 1000, 0, 0, 0, 1)
 
 
+def unknown_date_reason(article):
+    """Classify available transient publication evidence; no raw values retained."""
+    from fats_news.parsers.dates import parse_publication_date, parse_display_timestamp
+    from fats_news.parsers.html_publication import local_timestamp
+    metadata = article.get('metadata') or {}
+    if metadata.get('publication_conflict'):
+        return 'conflicting_publication_evidence'
+    values = metadata.get('publication_raw', [])
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, (list, tuple)):
+        values = []
+    values = [v for v in values[:16] if isinstance(v, str) and len(v) <= 256]
+    if any((local_timestamp(v) is not None or parse_display_timestamp(v) is not None)
+           and parse_publication_date(v) is None for v in values):
+        return 'local_clock_without_resolved_timezone'
+    if values:
+        return 'unresolved_publication_field'
+    return 'no_parseable_publication_evidence'
+
+
 def write_diagnostics(directory, url, hours, payload):
     """Optional bounded local diagnostic evidence; no article lists or bodies."""
     report = payload['report']
     counts = {}
+    unknown_reasons = {}
     for article in report.get('articles', []):
         status = article.get('date_status', 'UNKNOWN_DATE')
         counts[status] = counts.get(status, 0) + 1
+        if status == 'UNKNOWN_DATE':
+            reason = unknown_date_reason(article)
+            unknown_reasons[reason] = unknown_reasons.get(reason, 0) + 1
     browser = payload.get('browser') or {}
     trace = report.get('source_trace', [])
     data = {
         'publisher': catalog_key(url), 'target_url': report.get('target_url', url),
         'hours': hours, 'checked_at': report.get('checked_at'), 'status': report.get('status'),
-        'counts': counts, 'metrics': report.get('metrics', {}),
+        'counts': counts, 'unknown_date_reasons': unknown_reasons,
+        'metrics': report.get('metrics', {}),
         'diagnostic_counts': report.get('diagnostic_counts', {}),
         'warnings': [str(value)[:1000] for value in report.get('errors', [])[:40]],
         'sources': trace[:60], 'source_trace_truncated': len(trace) > 60,

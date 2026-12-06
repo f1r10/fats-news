@@ -112,3 +112,21 @@ async def test_explicit_category_with_og_article_metadata_is_listing(tmp_path, m
     result = await engine.scan(root, hours=24, now=now)
     assert {a.url for a in result.report.confirmed} == {root+f'news/story-{i}' for i in range(3)}
     assert result.report.coverage_status == 'unverified'
+
+
+def test_unknown_date_reasons_do_not_store_raw_values(tmp_path):
+    from tools.validate_publishers import write_diagnostics
+    report = {'articles': [
+        {'date_status': 'UNKNOWN_DATE', 'metadata': {'publication_raw': ['06-12-2026 06:45']}},
+        {'date_status': 'UNKNOWN_DATE', 'metadata': {'publication_conflict': True}},
+        {'date_status': 'UNKNOWN_DATE', 'metadata': {}},
+        {'date_status': 'UNKNOWN_DATE', 'metadata': {'publication_raw': ['opaque-value']}},
+    ]}
+    write_diagnostics(tmp_path, 'https://publisher.example.com/', 24, {'report': report})
+    raw = (tmp_path/'publisher.example.com.24h.json').read_text()
+    reasons = json.loads(raw)['unknown_date_reasons']
+    assert reasons == {'local_clock_without_resolved_timezone': 1,
+                       'conflicting_publication_evidence': 1,
+                       'no_parseable_publication_evidence': 1,
+                       'unresolved_publication_field': 1}
+    assert 'opaque-value' not in raw and '06-12-2026 06:45' not in raw
