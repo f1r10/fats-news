@@ -301,6 +301,10 @@ def print_report(result, limit=None):
 
 
 def main():
+    import sys
+    if len(sys.argv)>1 and sys.argv[1]=="site-learn":
+        from fats_news.brain.site_learning import main as learn
+        raise SystemExit(learn(sys.argv[2:]))
 
     parser = build_parser()
 
@@ -363,7 +367,22 @@ def main():
                          args.index_fallback, args.cold, args.audit, args.no_browser))
     if args.open_on_failure and not automatic:
         parser.error("--open-on-failure requires automatic browser mode")
-    if args.index_only:
+    learned = study = None
+    if not any((args.direct_only,args.feeds_only,args.index_only,args.index_fallback,args.cold,args.audit,args.open_on_failure,
+                automatic_feeds,json_lists)):
+        from fats_news.brain.site_learning import lookup_plan, replay, unavailable_result
+        try:
+            learned,study=lookup_plan(args.url,args.hours)
+        except (ValueError,OSError) as exc:
+            parser.error(str(exc))
+    if learned:
+        profile,proof=learned
+        result,_,_,_=asyncio.run(replay(profile,args.hours,None,requested=args.url,limits=limits))
+        result.reasons.append("trained_window:"+str(profile.learned_window_hours))
+        result.reasons.append("training_status:"+proof["status"])
+    elif study:
+        result=unavailable_result(args.url,args.hours,study)
+    elif args.index_only:
         index = asyncio.run(lookup_index(args.url, args.hours, max_requests=args.max_requests,
             max_total_bytes=args.max_bytes, max_elapsed_seconds=args.max_seconds))
         report = DiscoveryReport(args.url, index.checked_at, args.hours,

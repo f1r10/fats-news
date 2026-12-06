@@ -1,0 +1,90 @@
+import json
+from datetime import datetime,timezone
+import httpx
+import pytest
+from fats_news.brain.site_learning import train_site,lookup_plan,replay,unavailable_result,learning_path
+
+ROOT="https://publisher.example.com/"
+NOW=datetime(2026,12,6,17,tzinfo=timezone.utc)
+FEED=ROOT+"rss.xml"
+
+def feed():
+    rows=[("recent","Sun, 06 Dec 2026 16:30:00 GMT"),
+          ("day","Sun, 06 Dec 2026 10:00:00 GMT"),
+          ("older","Fri, 04 Dec 2026 12:00:00 GMT"),
+          ("boundary","Tue, 01 Dec 2026 12:00:00 GMT")]
+    return "<rss><channel>"+"".join(f"<item><title>{name}</title><link>{ROOT}news/{name}</link><pubDate>{dt}</pubDate></item>" for name,dt in rows)+"</channel></rss>"
+
+@pytest.mark.asyncio
+async def test_learning_then_fixed_replay_multiple_windows(tmp_path,monkeypatch):
+    monkeypatch.setenv("FAST_NEWS_PUBLISHER_CATALOG",str(tmp_path/"missing.json"))
+    calls=[]
+    def handler(req):
+        calls.append(str(req.url))
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if req.url.path=="/":
+            return httpx.Response(200,text='<html><head><link rel="alternate" type="application/rss+xml" href="/rss.xml"></head><body>News</body></html>')
+        if str(req.url)==FEED:
+            return httpx.Response(200,text=feed())
+        return httpx.Response(404)
+    path=tmp_path/"study.sqlite3"
+    transport=httpx.MockTransport(handler)
+    evidence=await train_site(ROOT,(1,24,72),path=path,now=NOW,accept_provisional=True,transport=transport)
+    assert all(w["activated"] for w in evidence["windows"]),evidence
+    for h,count in [(1,1),(24,2),(72,3)]:
+        calls.clear()
+        plan,study=lookup_plan(ROOT,h,path)
+        assert plan and study
+        result,_,reason,horizon=await replay(plan[0],h,NOW,transport=transport)
+        assert reason is None and horizon and len(result.report.confirmed)==count
+        assert calls==[ROOT+"robots.txt",FEED]
+        assert result.report.incomplete and result.report.coverage_status=="unverified"
+    plan,study=lookup_plan(ROOT,96,path)
+    assert plan is None and study
+    assert unavailable_result(ROOT,96,study,NOW).report.status=="site_learning_required"
+    import sqlite3
+    with sqlite3.connect(path) as db:
+        dump="\n".join(db.iterdump())
+    assert ROOT+"news/recent" not in dump
+    assert ROOT+"news/day" not in dump
+
+@pytest.mark.asyncio
+async def test_policy_change_never_replays_source(tmp_path,monkeypatch):
+    monkeypatch.setenv("FAST_NEWS_PUBLISHER_CATALOG",str(tmp_path/"missing.json"))
+    path=tmp_path/"study.sqlite3"
+    def handler(req):
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if req.url.path=="/":
+            return httpx.Response(200,text='<html><head><link rel="alternate" type="application/rss+xml" href="/rss.xml"></head></html>')
+        if str(req.url)==FEED:
+            return httpx.Response(200,text=feed())
+        return httpx.Response(404)
+    await train_site(ROOT,(24,),path=path,now=NOW,accept_provisional=True,transport=httpx.MockTransport(handler))
+    plan,_=lookup_plan(ROOT,24,path)
+    def denied(req):
+        assert req.url.path=="/robots.txt"
+        return httpx.Response(200,text="User-agent: *\nDisallow: /")
+    result,_,reason,_=await replay(plan[0],24,NOW,transport=httpx.MockTransport(denied))
+    assert reason=="learned_source_policy_changed"
+    assert result.report.metrics.http_requests==1
+    assert not result.report.confirmed
+
+@pytest.mark.asyncio
+async def test_empty_learning_does_not_activate(tmp_path,monkeypatch):
+    monkeypatch.setenv("FAST_NEWS_PUBLISHER_CATALOG",str(tmp_path/"missing.json"))
+    def denied(req):
+        assert req.url.path=="/robots.txt"
+        return httpx.Response(200,text="User-agent: *\nDisallow: /")
+    path=tmp_path/"study.sqlite3"
+    evidence=await train_site(ROOT,(1,24,72),path=path,now=NOW,transport=httpx.MockTransport(denied))
+    assert evidence["restricted"]
+    plan,study=lookup_plan(ROOT,24,path)
+    assert plan is None and study
+    assert evidence["reference_metrics"]["http_requests"]==1
+
+def test_missing_database_does_not_create_file(tmp_path):
+    p=tmp_path/"absent.sqlite3"
+    assert lookup_plan(ROOT,24,p)==(None,None)
+    assert not p.exists()

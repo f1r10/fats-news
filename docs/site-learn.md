@@ -1,0 +1,19 @@
+# Site learning: separate discovery from live execution
+
+V1 is an opt-in experimental implementation. It does not replace the old Brain for unlearned sites.
+
+```bash
+FAST_NEWS_SITE_LEARN_DB=data/site-learn-test.sqlite3 uv run fast-news site-learn https://publisher.example.com/ --windows 1,24,72 --confirm-authorized --accept-provisional
+FAST_NEWS_SITE_LEARN_DB=data/site-learn-test.sqlite3 uv run fast-news https://publisher.example.com/ --time 1
+FAST_NEWS_SITE_LEARN_DB=data/site-learn-test.sqlite3 uv run fast-news https://publisher.example.com/ --time 24
+FAST_NEWS_SITE_LEARN_DB=data/site-learn-test.sqlite3 uv run fast-news https://publisher.example.com/ --time 72
+FAST_NEWS_SITE_LEARN_DB=data/site-learn-test.sqlite3 uv run fast-news site-learn https://publisher.example.com/ --show
+```
+
+Learning is an explicit, comparatively expensive operation. It profiles the origin, evaluates reviewed and advertised HTML listings even if a structured feed already returned results, and examines the structured inventory. It reuses existing guarded parsers, budgets and source compiler. For each requested window the compiler selects sources by marginal verified URL yield, date quality and latency; other observed sources remain fallback, inventory or exploration. Independent replays run at the same frozen clock, only executing compiled primary sources and required date corroborators (plus advertised pagination). No homepage rediscovery. Training compares exact URL sets and dates in memory; no article lists, bodies or timestamps are stored. Each activated plan must have at least 99% observed reference recall, no matched-date conflict, no replay validation failure and current temporal horizon support. The default additionally requires the existing strict reference audit. `--accept-provisional` explicitly allows an incomplete reference; it does not claim complete coverage. A failed retraining does not overwrite a working plan. Access restrictions stop subsequent replay stages.
+
+Normal CLI requests for a studied origin select the smallest activated window at least as wide as requested. A missing plan or changed source/configuration is reported explicitly, without silently starting another discovery pass. Unknown sites retain legacy behavior. `--direct-only`, explicit feed/index modes, `--cold` and `--audit` bypass the learned-plan dispatcher. Runtime still checks robots, current external approvals, parser structure and temporal evidence. Quiet windows can legitimately return zero. Every runtime result has unverified coverage; even a successful historical reference comparison is not proof of live website completeness.
+
+V1 boundaries: whole origins only; dynamic calendar/numbered sitemap leaves are not activated as fixed primary sources; reviewed official cross-origin RSS and explicit JSON descriptors remain in their existing opt-in modes, not automatically authorized. V5 individual header/timezone hypotheses are not promoted to confirmed dates. One learning session cannot estimate longitudinal change rates or prove that a temporarily redundant feed is permanently redundant. Periodic monitoring, automatic drift-triggered retraining, dynamic archive resolvers, learned selectors, conditional GET with a separate bounded metadata cache, and verified individual adapter promotion are future stages. No upstream profiler implementation is copied.
+
+Research: https://trafilatura.readthedocs.io/en/latest/usage-python.html ; https://docs.scrapy.org/en/latest/topics/jobs.html ; https://doi.org/10.1145/958942.958945 ; https://developers.google.com/search/docs/crawling-indexing/sitemaps/news-sitemap . The operator-supplied news-gatherer profiler separates structural learning from collection; this implementation uses the existing Fast-News primitives and stricter date semantics.
