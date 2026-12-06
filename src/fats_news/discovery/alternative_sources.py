@@ -219,15 +219,17 @@ def approved_feeds(target, supplied=(), *, optional=False):
     return result
 
 
-async def scan_approved_feeds(target, hours, endpoints, *, now=None, transport=None, json_lists=(), **limits):
+async def scan_approved_feeds(target, hours, endpoints, *, now=None, transport=None, json_lists=(), discover_directory=False, **limits):
     from fats_news.discovery.structured_lists import parse_json_list
     started = time.perf_counter()
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     host = publisher_host(target)
-    endpoints = approved_feeds(target, endpoints) if endpoints or not json_lists else []
+    if discover_directory and (endpoints or json_lists):
+        raise ValueError("Directory mode cannot be combined with configured endpoints")
+    endpoints = [] if discover_directory else approved_feeds(target, endpoints) if endpoints or not json_lists else []
     json_by_url = {src.url: src for src in json_lists}
     endpoints = list(dict.fromkeys([*endpoints, *json_by_url]))
-    if not 1 <= len(endpoints) <= FEED_LIMIT:
+    if not discover_directory and not 1 <= len(endpoints) <= FEED_LIMIT:
         raise ValueError('Configure 1–32 total approved structured endpoints')
     report = DiscoveryReport(canonical_root(target), now, hours, mode=ScanMode.FEEDS,
                              status='feed_results', incomplete=True)
@@ -237,8 +239,35 @@ async def scan_approved_feeds(target, hours, endpoints, *, now=None, transport=N
     policies = {}
     stopped_origins = set()
     parsed = []
-    async with HTTPClient(metrics=report.metrics, transport=transport, retries=0, **limits) as client:
+    # Keep the directory lookup and feed requests in one client/budget.
+    # The existing SITE-LEARN client honors advertised robots pacing.
+    if discover_directory:
+        from fats_news.brain.site_learning import SiteLearningClient
+        from fats_news.discovery.homepage import discover_homepage
+        client_type=SiteLearningClient
+    else:
+        client_type=HTTPClient
+    async with client_type(metrics=report.metrics, transport=transport, retries=0, **limits) as client:
+        if discover_directory:
+            home=await discover_homepage(client,target,feed_directory_limit=FEED_LIMIT)
+            policy=home.policy
+            report.target_url=policy.root_url
+            report.errors=["Publisher-advertised feed snapshots only; no article crawling or sitemap expansion. Coverage is unverified."]
+            report.errors.extend(home.errors)
+            if (not policy.allowed or client.access_denial_seen or client.access_blocked(policy.root_url)
+                    or client.rate_limited(policy.root_url) or client.server_failure_seen):
+                report.status="feed_access_restricted"
+            elif not client.resource_limited:
+                endpoints=list(dict.fromkeys(u for u in home.feed_urls if policy.permits(u)))[:FEED_LIMIT]
+                policies[canonical_root(policy.root_url)]=policy
+            report.discovered_sources=list(endpoints)
+            # Advertised same-origin URLs are not externally approved roots.
+            report.authorized_source_roots=[]
         for url in endpoints:
+            if discover_directory and (client.access_denial_seen or client.access_blocked(url)
+                    or client.rate_limited(url) or client.server_failure_seen):
+                report.status="feed_access_restricted"
+                break
             if client.resource_limited:
                 report.status = 'resource_limit'
                 break
@@ -297,9 +326,13 @@ async def scan_approved_feeds(target, hours, endpoints, *, now=None, transport=N
                     stopped_origins.add(stop_key)
         if client.resource_limited:
             report.status = 'resource_limit'
+        elif discover_directory and (client.access_denial_seen or client.server_failure_seen
+                or any(client.access_blocked(u) or client.rate_limited(u) for u in endpoints)):
+            report.status="feed_access_restricted"
+            report.errors.append("Publisher restricted access; stopped further requests and retained only results already received.")
     report.articles = classify_articles(merge_articles(parsed), hours=hours, now=now)
     report.articles.sort(key=lambda a: (a.published_at or datetime.min.replace(tzinfo=timezone.utc), a.url), reverse=True)
-    if report.status != 'resource_limit':
+    if report.status not in ('resource_limit','feed_access_restricted'):
         report.status = 'feed_results' if report.confirmed else 'feed_no_confirmed' if report.executed_sources else 'feed_unavailable'
     report.metrics.discovered_sources = len(endpoints)
     report.metrics.duration_ms = (time.perf_counter() - started) * 1000

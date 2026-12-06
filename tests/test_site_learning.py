@@ -897,3 +897,26 @@ def test_date_diagnostics_keeps_raw_clock_without_article_url():
     article=Article(ROOT+"news/private-example",metadata={"publication_raw":"Sun, 06 Dec 2026 14:47:00","publication_field":"pubDate"})
     result=date_diagnostics(SourceDiscovery(source_articles={FEED:[article]},observations=[SourceObservation(url=FEED,kind=SourceKind.RSS)]))
     assert result==[{"source":FEED,"undated":1,"fields":{"pubDate":1},"raw_date_examples":["Sun, 06 Dec 2026 14:47:00"]}]
+
+
+@pytest.mark.asyncio
+async def test_restricted_learning_exports_observed_results_without_activating_or_persisting_urls(tmp_path,monkeypatch):
+    import sqlite3
+    from fats_news.brain import site_learning as sl
+    from fats_news.discovery.sources import SourceDiscovery
+    from fats_news.core.models import Article,ScanMetrics
+    from datetime import timedelta
+    url=ROOT+"news/already-observed"
+    async def explore(*args,**kwargs):
+        return SourceDiscovery(articles=[Article(url,published_at=NOW-timedelta(minutes=10))],
+            errors=["HTTP 429"],truncated=True),ScanMetrics(),ROOT,None,None,True
+    monkeypatch.setattr(sl,"explore",explore)
+    path=tmp_path/"study.sqlite3"
+    output=await sl.train_site(ROOT,(24,),now=NOW,path=path,accept_provisional=True,include_results=True)
+    assert output["restricted"] and not output["windows"][0]["activated"]
+    assert output["windows"][0]["reference_count"]==1
+    assert output["reference_results"][0]["url"]==url
+    assert sl.lookup_plan(ROOT,24,path)[0] is None
+    assert sl.lookup_partial_plan(ROOT,24,path) is None
+    with sqlite3.connect(path) as db:
+        assert url not in "\n".join(db.iterdump())

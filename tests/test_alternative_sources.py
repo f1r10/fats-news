@@ -282,3 +282,29 @@ async def test_masrawy_feed_local_clock_end_to_end_with_configured_timezone(monk
     assert report.metrics.http_requests==2
     assert report.confirmed[0].published_at==datetime(2026,12,6,19,42,47,tzinfo=timezone.utc)
     assert report.incomplete and report.coverage_status=="unverified"
+
+
+@pytest.mark.asyncio
+async def test_feed_directory_preserves_results_and_stops_on_429():
+    target="https://publisher.test/"
+    calls=[]
+    def handler(req):
+        calls.append(req.url.path)
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if req.url.path=="/":
+            return httpx.Response(200,text='<html><a href="/rss">RSS</a></html>')
+        if req.url.path=="/rss":
+            return httpx.Response(200,text='<html><a href="/rss/feed/1/news">One</a><a href="/rss/feed/2/news">Two</a><a href="/rss/feed/3/news">Three</a></html>')
+        if req.url.path=="/rss/feed/1/news":
+            return httpx.Response(200,text='<rss><channel><item><link>'+target+'news/1</link><title>Story</title><pubDate>Sat, 05 Dec 2026 18:00:00 GMT</pubDate></item></channel></rss>')
+        if req.url.path=="/rss/feed/2/news":
+            return httpx.Response(429,headers={"Retry-After":"120"})
+        pytest.fail("Unexpected request after rate limit: "+str(req.url))
+    report=await scan_approved_feeds(target,24,[],now=NOW,transport=httpx.MockTransport(handler),discover_directory=True)
+    assert report.status=="feed_access_restricted"
+    assert report.incomplete and report.coverage_status=="unverified"
+    assert len(report.confirmed)==1 and report.confirmed[0].url==target+"news/1"
+    assert calls==["/robots.txt","/","/rss","/rss/feed/1/news","/rss/feed/2/news"]
+    assert report.metrics.http_requests==5
+    assert report.authorized_source_roots==[]

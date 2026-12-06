@@ -69,6 +69,16 @@ uv run fast-news --help
 
 The repository/package name is `fats-news`; the executable is `fast-news`. Run the following examples from the project directory. Replace the illustrative publisher URL with a website you are authorized to scan.
 
+### Lightweight advertised feed snapshots
+
+For publishers with many advertised RSS categories, use:
+
+```bash
+uv run fast-news https://publisher.example/ --time 24 --feed-directory
+```
+
+This reads at most 32 same-origin advertised feeds without crawling articles or expanding sitemaps. Results remain coverage-unverified, and a publisher access restriction stops additional requests while preserving already received results. Use only with permitted publisher access. During explicit single-site training, add `--include-results` to include the current confirmed reference URLs in the JSON output even when training is interrupted. They are not persisted in Brain.
+
 ### Standard usage
 
 ```bash

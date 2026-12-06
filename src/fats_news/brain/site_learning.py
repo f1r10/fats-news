@@ -883,7 +883,7 @@ async def optimize_article_budget(profile,reference,baseline,hours,now,*,target,
 
 
 async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provisional=False,
-                     transport=None,train_limits=None,replay_limits=None,deep=False,cache_path=None):
+                     transport=None,train_limits=None,replay_limits=None,deep=False,cache_path=None,include_results=False):
     target=target_origin(target)
     now=clock(now)
     windows=tuple(sorted(set(windows)))
@@ -919,7 +919,9 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
     stop_cause="reference_access_or_transport_failure" if restricted else None
     rejected=set()
     for hours in windows:
-        proof={"hours":hours,"activated":False}
+        # Report the actual deduplicated observations even if replay must
+        # stop for access restrictions. This is not a successful plan.
+        proof={"hours":hours,"activated":False,"reference_count":len(confirmed_map(reference,hours,now))}
         evidence["windows"].append(proof)
         if stop:
             proof["status"]="previous_stage_stopped"
@@ -1056,6 +1058,14 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
         evidence["source_memory_preserved"]=True
     persist_study(path,target,now,evidence,active,partial if not stop else (),
         revoke_partial_windows=windows if not accept_provisional and not stop else ())
+    # Export only on request, after persistence: article URLs/titles never
+    # enter the learning database. No request is made by this export.
+    if include_results:
+        evidence["reference_results"]=[{"url":a.url,"title":a.title,
+            "published_at":a.published_at.isoformat(),"date_status":a.date_status.value}
+            for a in sorted(result_articles(reference,max(windows),now),
+                key=lambda a:a.published_at or datetime.min.replace(tzinfo=timezone.utc),reverse=True)
+            if a.date_status.value=="CONFIRMED"]
     return evidence
 
 
@@ -1283,12 +1293,15 @@ def main(argv=None):
     p.add_argument("--confirm-authorized",action="store_true")
     p.add_argument("--accept-provisional",action="store_true",help="Activate a matching bounded replay even if reference coverage is incomplete")
     p.add_argument("--deep",action="store_true",help="Use a deeper reference and independently benchmark smaller runtime article budgets")
+    p.add_argument("--include-results",action="store_true",help="Include current confirmed reference URLs in single-site JSON even if learning stops; not stored in Brain")
     modes=p.add_mutually_exclusive_group()
     modes.add_argument("--show",action="store_true",help="Read latest learning evidence without network access")
     modes.add_argument("--inventory",action="store_true",help="List stored active and partial plans without network access")
     modes.add_argument("--refresh",action="store_true",help="Check existing learned plans without broad discovery")
     args=p.parse_args(argv)
     try:
+        if args.include_results and (args.domains_file or args.inventory or args.show or args.refresh):
+            p.error("--include-results requires single-site training")
         if args.inventory:
             print(json.dumps(stored_plan_inventory(),indent=2,ensure_ascii=False))
             return 0
@@ -1315,7 +1328,7 @@ def main(argv=None):
             evidence=asyncio.run(refresh_site(args.site,windows,cache_path=cache_path))
             print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
             return 0 if all(w["healthy"] for w in evidence["windows"]) else 2
-        evidence=asyncio.run(train_site(args.site,windows,accept_provisional=args.accept_provisional,deep=args.deep,cache_path=cache_path))
+        evidence=asyncio.run(train_site(args.site,windows,accept_provisional=args.accept_provisional,deep=args.deep,cache_path=cache_path,include_results=args.include_results))
         print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
         return 0 if any(w["activated"] or w.get("partial_saved") for w in evidence["windows"]) else 2
     except (ValueError,OSError,sqlite3.Error) as exc:

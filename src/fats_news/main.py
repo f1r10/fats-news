@@ -114,6 +114,8 @@ def build_parser():
                          help="If direct discovery is incomplete or empty, query the independent GDELT index")
     sources.add_argument("--index-only", action="store_true",
                          help="Query GDELT only; do not contact the publisher or change Brain")
+    sources.add_argument("--feed-directory",action="store_true",
+                         help="Discover publisher-advertised feeds and read snapshots only; no article crawling")
     sources.add_argument("--feeds-only", action="store_true",
                          help="Read explicitly approved publisher feeds without crawling article pages")
     parser.add_argument("--feed", action="append", default=[],
@@ -350,7 +352,7 @@ def main():
 
     if args.feed and not args.feeds_only:
         parser.error("--feed requires --feeds-only")
-    if (args.index_only or args.feeds_only) and (args.cold or args.audit):
+    if (args.index_only or args.feeds_only or args.feed_directory) and (args.cold or args.audit):
         parser.error("--cold and --audit are for direct publisher discovery")
     if (args.index_only or args.index_fallback) and args.hours > 720:
         parser.error("Index lookup supports at most 720 hours")
@@ -360,20 +362,20 @@ def main():
     browser = None
     automatic_feeds = []
     json_lists = []
-    if not any((args.direct_only, args.feeds_only, args.index_only,
+    if not any((args.direct_only, args.feeds_only, args.feed_directory, args.index_only,
                 args.index_fallback, args.cold, args.audit)):
         try:
             automatic_feeds = approved_feeds(args.url, optional=True)
             json_lists = load_json_lists(args.url)
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
-    automatic = not any((args.direct_only, args.feeds_only, args.index_only,
+    automatic = not any((args.direct_only, args.feeds_only, args.feed_directory, args.index_only,
                          args.index_fallback, args.cold, args.audit, args.no_browser))
     if args.open_on_failure and not automatic:
         parser.error("--open-on-failure requires automatic browser mode")
     learned = study = None
     partial_mode=False
-    if not any((args.direct_only,args.feeds_only,args.index_only,args.index_fallback,args.cold,args.audit,args.open_on_failure,
+    if not any((args.direct_only,args.feeds_only,args.feed_directory,args.index_only,args.index_fallback,args.cold,args.audit,args.open_on_failure,
                 automatic_feeds,json_lists)):
         from fats_news.brain.site_learning import lookup_plan, lookup_partial_plan, replay, mark_partial, unavailable_result, learning_path, lookup_legacy_replay
         from fats_news.discovery.metadata_cache import metadata_path
@@ -414,6 +416,13 @@ def main():
             result.report.errors.append("No compatible SITE-LEARN plan; performed one bounded ordinary discovery attempt.")
         else:
             result=unavailable_result(args.url,args.hours,study)
+    elif args.feed_directory:
+        try:
+            report=asyncio.run(scan_approved_feeds(args.url,args.hours,[],discover_directory=True,**limits))
+        except (ValueError,OSError) as exc:
+            parser.error(str(exc))
+        result=EngineResult(report=report,plan=ExecutionPlan(mode=ScanMode.FEEDS),
+                            reasons=["advertised_feed_snapshots","brain_unchanged"])
     elif args.index_only:
         index = asyncio.run(lookup_index(args.url, args.hours, max_requests=args.max_requests,
             max_total_bytes=args.max_bytes, max_elapsed_seconds=args.max_seconds))
