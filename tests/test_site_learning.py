@@ -306,3 +306,45 @@ def test_aawsat_reviewed_identity_only_observed_urls_and_conflicts():
     assert len(normalized.articles)==1
     assert normalized.source_articles[home][0].url==node
     assert normalized.observations[1].recent_articles==1
+
+
+@pytest.mark.asyncio
+async def test_aawsat_alias_overlap_eliminates_article_fetches_and_redundant_homepage():
+    from fats_news.discovery.article_identity import normalize_discovery
+    from fats_news.discovery.sources import discover_sources
+    from fats_news.discovery.homepage import AccessPolicy
+    from fats_news.core.client import HTTPClient
+    from fats_news.core.models import ScanMetrics
+    from fats_news.brain.site_learning import choose_profile,confirmed_map
+    from datetime import timedelta
+    from email.utils import format_datetime
+    from urllib.parse import quote
+    root="https://aawsat.com/"
+    feed_url=root+"feed"
+    ids=list(range(5349800,5349823))
+    rss_items=[(i,NOW-timedelta(minutes=5+j)) for j,i in enumerate(ids)]
+    rss_items.append((5349000,NOW-timedelta(hours=30)))
+    rss="<rss><channel>"+"".join(
+        f"<item><title>Story {i}</title><link>{root}node/{i}</link><pubDate>{format_datetime(stamp,usegmt=True)}</pubDate></item>"
+        for i,stamp in rss_items)+"</channel></rss>"
+    html="<html><body><main>"+"".join(
+        f'<h2><a href="/{quote("العالم")}/{i}-{quote("خبر")}">Story {i}</a></h2>' for i in ids)+"</main></body></html>"
+    calls=[]
+    async def handler(req):
+        url=str(req.url)
+        calls.append(url)
+        if url==feed_url:
+            return httpx.Response(200,text=rss)
+        if url==root:
+            return httpx.Response(200,text=html)
+        raise AssertionError("Duplicate alias request: "+url)
+    async with HTTPClient(transport=httpx.MockTransport(handler)) as client:
+        raw=await discover_sources(client,[feed_url,root],AccessPolicy(root_url=root,allowed=True),
+            now=NOW,hours=24,follow_indexes=False,html_listing_urls={root},reuse_known_dates=True)
+    assert sorted(calls)==sorted([feed_url,root])
+    assert len({a.url for a in raw.articles})==47
+    normalized=normalize_discovery(raw,now=NOW,hours=24)
+    assert len(normalized.articles)==24
+    assert len(confirmed_map(normalized,24,NOW))==23
+    profile=choose_profile(root,normalized,24,NOW,ScanMetrics(),None,None)
+    assert [p.url for p in profile.primary_sources]==[feed_url]
