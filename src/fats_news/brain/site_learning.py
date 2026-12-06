@@ -47,6 +47,11 @@ CREATE TABLE IF NOT EXISTS learned_plans (
     checked_at TEXT NOT NULL, profile_json TEXT NOT NULL, evidence_json TEXT NOT NULL,
     PRIMARY KEY (origin,hours)
 );
+CREATE TABLE IF NOT EXISTS partial_plans (
+    origin TEXT NOT NULL, hours INTEGER NOT NULL,
+    checked_at TEXT NOT NULL, profile_json TEXT NOT NULL, evidence_json TEXT NOT NULL,
+    PRIMARY KEY (origin,hours)
+);
 """
 REPLAY_LIMITS = dict(max_requests=80, max_total_bytes=32*1024*1024,
                      max_elapsed_seconds=45, max_source_documents=40)
@@ -161,7 +166,30 @@ def lookup_plan(target,hours,path=None):
     return None,json.loads(study[0]) if study else None
 
 
-def persist_study(path,origin,now,evidence,plans):
+def lookup_partial_plan(target,hours,path=None):
+    """A separate, explicitly opted-in incomplete route, never an active plan."""
+    path=Path(path or learning_path()).resolve()
+    if not path.is_file():
+        return None
+    try:
+        origin=target_origin(target)
+    except ValueError:
+        return None
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=15)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='partial_plans'").fetchone():
+            return None
+        row=db.execute("SELECT hours,profile_json,evidence_json FROM partial_plans WHERE origin=? AND hours>=? ORDER BY hours LIMIT 1",(origin,hours)).fetchone()
+    if row is None:
+        return None
+    profile=decode_profile(row[1],0)
+    proof=json.loads(row[2])
+    if (profile.learned_window_hours!=row[0] or not canonical_redirect_allowed(origin,profile.site_url)
+            or proof.get("status")!="partial_saved" or not static_primary(profile)):
+        raise ValueError("Invalid partial plan")
+    return profile,proof
+
+
+def persist_study(path,origin,now,evidence,plans,partial=()):
     """Replace only successfully revalidated window plans, atomically.
 
     A failed study never erases a previous working plan. The latest study
@@ -172,6 +200,12 @@ def persist_study(path,origin,now,evidence,plans):
                    (origin,now.isoformat(),json.dumps(evidence,allow_nan=False)))
         for hours,profile,proof in plans:
             db.execute("INSERT OR REPLACE INTO learned_plans VALUES (?,?,?,?,?)",
+                       (origin,hours,now.isoformat(),encode_profile(profile),json.dumps(proof,allow_nan=False)))
+        # Latest partial evidence is explicitly opt-in. Do not let a new
+        # failed/denied study silently revive an old incomplete route.
+        db.execute("DELETE FROM partial_plans WHERE origin=?",(origin,))
+        for hours,profile,proof in partial:
+            db.execute("INSERT INTO partial_plans VALUES (?,?,?,?,?)",
                        (origin,hours,now.isoformat(),encode_profile(profile),json.dumps(proof,allow_nan=False)))
 
 
@@ -412,7 +446,8 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
                 first.truncated=True
             elif roots and not blocked(client,policy) and not client.resource_limited:
                 second=await discover_sources(client,roots,policy,hours=hours,now=now,
-                    max_sources=max(1,len(roots)),follow_indexes=False,html_listing_urls=set(roots))
+                    max_sources=max(1,len(roots)),follow_indexes=False,html_listing_urls=set(roots),
+                    reuse_known_dates=True,known_articles=first.articles)
             result=combine_discoveries(first,second)
             result.errors=list(dict.fromkeys(warnings+result.errors))
         restricted = blocked(client,policy) or (not policy.permits(root) and not result.observations)
@@ -459,7 +494,8 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
                 reason = "learned_source_policy_changed"
             else:
                 discovery = await discover_sources(client,roots,policy,hours=hours,now=now,
-                    max_sources=budget["max_source_documents"],follow_indexes=False,html_profile=profile)
+                    max_sources=budget["max_source_documents"],follow_indexes=False,html_profile=profile,
+                    reuse_known_dates=True)
                 if blocked(client,policy):
                     reason = "learned_access_restricted"
                 elif client.resource_limited:
@@ -544,6 +580,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
               "failure_status_counts":{str(code):sum(not o.success and o.http_status==code for o in reference.observations)
                 for code in sorted({o.http_status for o in reference.observations if not o.success and o.http_status is not None})}}
     active=[]
+    partial=[]
     stop=restricted
     rejected=set()
     for hours in windows:
@@ -556,6 +593,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
         profile=learn_url_patterns(profile,[a for a in result_articles(reference,hours,now) if a.date_status.value=="CONFIRMED"])
         alternatives=alternate_profiles(profile,reference,hours,now) or []
         attempts=[]
+        best_partial=None
         proof["attempts"]=attempts
         # At most two independent replays per window. Avoid repeating a
         # failed request after access restrictions or hard resource limits.
@@ -602,6 +640,24 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
             good=(reason is None and proof["reference_count"]>0 and proof["observed_recall"]>=.99
                   and proof["date_conflicts"]==0 and horizon
                   and not any(a.metadata.get("publication_conflict") for a in result.report.articles))
+            # Return usable confirmed news even if live rotation or limited
+            # pagination prevents activation. Keep this in a distinct table,
+            # only under explicit --accept-provisional. No fabricated dates.
+            valid_reasons=set(attempt["validation_reasons"])
+            if (accept_provisional and result.report.confirmed and proof["date_conflicts"]==0
+                    and not any(a.metadata.get("publication_conflict") for a in result.report.articles)
+                    and reason in (None,"learned_plan_needs_revalidation")
+                    and valid_reasons <= {"source_budget_exhausted"}
+                    and not (result.validation.failed_sources or result.validation.missing_sources
+                             or result.validation.changed_sources)):
+                rank=(proof["observed_recall"] or 0,proof["replay_count"],-attempt["http_requests"])
+                if best_partial is None or rank>best_partial[0]:
+                    saved=dict(proof)
+                    saved["status"]="partial_saved"
+                    saved["activated"]=False
+                    saved["partial_saved"]=True
+                    saved["coverage"]="unverified"
+                    best_partial=(rank,candidate_profile,saved)
             if good and (proof["audit_passed"] or accept_provisional):
                 proof["activated"]=True
                 proof["status"]="observed_reference_validated" if proof["audit_passed"] else "provisional_activated"
@@ -612,8 +668,30 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
             failed=set(result.validation.failed_sources+result.validation.missing_sources+result.validation.changed_sources) if result.validation else set()
             if failed:
                 rejected.update(failed)
-    persist_study(path,target,now,evidence,active)
+        if not proof["activated"] and best_partial is not None and not stop:
+            _,partial_profile,partial_proof=best_partial
+            partial.append((hours,partial_profile,partial_proof))
+            proof["partial_saved"]=True
+            proof["partial_plan_sources"]=partial_proof["primary_sources"]
+            proof["status"]="partial_saved"
+        elif not proof["activated"] and proof.get("status")=="replay_evaluated":
+            proof["status"]="observed_recall_below_threshold" if (proof.get("observed_recall") or 0)<.99 else "activation_requirements_not_met"
+    persist_study(path,target,now,evidence,active,partial if not stop else ())
     return evidence
+
+
+def mark_partial(result):
+    # Preserve underlying failure status for diagnostics. Never report
+    # complete coverage or a successful validated refresh for partial plans.
+    report=result.report
+    if report.status in ("learned_results","learned_no_recent_observed","learned_plan_needs_revalidation"):
+        result.reasons.append("partial_replay_status:"+report.status)
+        report.status="learned_partial_results"
+    report.incomplete=True
+    report.coverage_status="unverified"
+    report.errors.append("This is an explicitly accepted partial learned plan, not a validated window; confirmed URLs are current but coverage may be incomplete.")
+    result.reasons.append("partial_learned_plan")
+    return result
 
 
 async def refresh_site(target,windows=(1,24,72),*,path=None,now=None,transport=None,limits=None):
@@ -644,6 +722,9 @@ async def refresh_site(target,windows=(1,24,72),*,path=None,now=None,transport=N
             row["status"]="previous_stage_stopped"
             continue
         learned,_=lookup_plan(target,hours,path)
+        partial_mode=learned is None
+        if partial_mode:
+            learned=lookup_partial_plan(target,hours,path)
         if not learned:
             row["status"]="site_learning_required"
             continue
@@ -653,7 +734,7 @@ async def refresh_site(target,windows=(1,24,72),*,path=None,now=None,transport=N
             continue
         key=(profile.site_url,profile.publication_timezone,profile.publication_calendar,
              profile.authorized_source_roots,replay_key(profile))
-        cached=snapshots.get(key)
+        cached=None if partial_mode else snapshots.get(key)
         if cached is not None:
             wide,discovery=cached
             validation=validate_execution(profile,discovery,checked_at=now,hours=hours)
@@ -666,7 +747,10 @@ async def refresh_site(target,windows=(1,24,72),*,path=None,now=None,transport=N
                 continue
         result,discovery,reason,horizon=await replay(profile,hours,now,requested=target,
                                                     limits=limits,transport=transport,pacing=pacing)
-        row.update(status=result.report.status,healthy=reason is None and horizon,
+        if partial_mode:
+            mark_partial(result)
+        row.update(status=result.report.status,healthy=not partial_mode and reason is None and horizon,
+            partial=partial_mode,
             confirmed=len(result.report.confirmed),live_horizon_support=horizon,
             http_requests=result.report.metrics.http_requests,duration_ms=round(result.report.metrics.duration_ms,2),
             trained_window=profile.learned_window_hours,
@@ -674,7 +758,7 @@ async def refresh_site(target,windows=(1,24,72),*,path=None,now=None,transport=N
             warnings=result.report.errors[:12])
         if reason in ("learned_access_restricted","learned_source_policy_changed","learned_configuration_changed","learned_resource_limit"):
             stop=True
-        if (reason is None and horizon and not discovery.edges
+        if (not partial_mode and reason is None and horizon and not discovery.edges
                 and all(s.kind in STRUCTURED and s.pagination_mode is None for s in planned_sources(profile))
                 and all(o.kind in STRUCTURED and o.articles_found==o.dated_articles for o in discovery.observations)):
             snapshots[key]=(hours,discovery)
@@ -715,6 +799,6 @@ def main(argv=None):
             return 0 if all(w["healthy"] for w in evidence["windows"]) else 2
         evidence=asyncio.run(train_site(args.site,windows,accept_provisional=args.accept_provisional))
         print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
-        return 0 if any(w["activated"] for w in evidence["windows"]) else 2
+        return 0 if any(w["activated"] or w.get("partial_saved") for w in evidence["windows"]) else 2
     except (ValueError,OSError,sqlite3.Error) as exc:
         p.error(str(exc))

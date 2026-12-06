@@ -779,6 +779,8 @@ async def discover_sources(
     early_listing_urls: set[str] | None = None,
     preferred_root_urls: set[str] | None = None,
     reserve_recovery: bool = False,
+    reuse_known_dates: bool = False,
+    known_articles=(),
 ) -> SourceDiscovery:
 
     if hours <= 0:
@@ -1328,7 +1330,7 @@ async def discover_sources(
                     html_profile=html_profile,
                     html_budget=html_budgets.get(url, 0),
                     article_request_budget=article_request_budget,
-                    defer_html=len(active_html) > 1 and url not in early_html,
+                    defer_html=(reuse_known_dates or len(active_html) > 1) and url not in early_html,
                     explicit_listing=url in early_html or (
                         not follow_indexes and url in active_html
                     ),
@@ -1405,7 +1407,7 @@ async def discover_sources(
                     )
                 )
 
-            if len(active_html) > 1 and observation.url in html_budgets and observation.url not in early_html and document.kind == SourceKind.HTML_LISTING:
+            if (reuse_known_dates or len(active_html) > 1) and observation.url in html_budgets and observation.url not in early_html and document.kind == SourceKind.HTML_LISTING:
                 html_cohort.append((observation, document))
 
             result.articles.extend(
@@ -1566,11 +1568,24 @@ async def discover_sources(
     if html_cohort and article_request_budget is not None and not client.resource_limited and not client.access_blocked(policy.root_url) and not client.rate_limited(policy.root_url) and not client.server_blocked(policy.root_url):
         from fats_news.discovery.articles import extract_article_cohort
         from fats_news.parsers.merge import merge_articles
+        if reuse_known_dates:
+            from fats_news.discovery.article_candidates import normalize_candidate
+            from dataclasses import replace
+            # All evidence is from this scan. Retain original source_document;
+            # these copies represent matching link membership, not independent
+            # publication timestamps. Conflicted/unknown dates never qualify.
+            existing={a.url:a for a in merge_articles(list(known_articles)+result.articles)
+                      if a.published_at is not None and not a.metadata.get("publication_conflict")}
+            for observation,document in html_cohort:
+                urls={u for raw in document.links+[a.url for a in document.articles]
+                      if (u:=normalize_candidate(raw,policy.root_url)) in existing and policy.permits(u)}
+                document.articles=merge_articles(document.articles+[
+                    replace(existing[u],metadata=dict(existing[u].metadata)) for u in sorted(urls)])
         verified, extraction_errors = await extract_article_cohort(client, policy, html_cohort, article_request_budget, articles=result.articles, checked_at=checked_at, hours=hours)
         result.errors.extend(extraction_errors)
         for observation, document in html_cohort:
             combined = merge_articles(document.articles + verified.get(observation.url, []))
-            result.articles.extend(verified.get(observation.url, []))
+            result.articles.extend(combined if reuse_known_dates else verified.get(observation.url, []))
             result.source_articles[observation.url] = combined
             dates = [a.published_at for a in combined if a.published_at is not None]
             observation.articles_found = len(combined)

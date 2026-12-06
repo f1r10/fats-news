@@ -228,3 +228,50 @@ async def test_refresh_missing_plan_issues_no_requests(tmp_path):
                               transport=httpx.MockTransport(handler))
     assert result["http_requests"]==0
     assert all(w["status"]=="site_learning_required" for w in result["windows"])
+
+
+@pytest.mark.asyncio
+async def test_partial_learning_returns_current_results_without_false_activation(tmp_path,monkeypatch):
+    from fats_news.brain import site_learning as sl
+    from fats_news.core.models import Article
+    from fats_news.discovery.sources import SourceDiscovery, SourceObservation
+    from fats_news.brain.models import SiteProfile, SourcePlan, PlanRole
+    from fats_news.core.models import SourceKind, ScanMetrics
+    rows=[Article(ROOT+"news/recent",published_at=datetime(2026,12,6,16,30,tzinfo=timezone.utc)),
+          Article(ROOT+"news/missing",published_at=datetime(2026,12,6,15,30,tzinfo=timezone.utc)),
+          Article(ROOT+"news/day",published_at=datetime(2026,12,6,10,tzinfo=timezone.utc)),
+          Article(ROOT+"news/older",published_at=datetime(2026,12,4,12,tzinfo=timezone.utc)),
+          Article(ROOT+"news/boundary",published_at=datetime(2026,12,1,12,tzinfo=timezone.utc))]
+    obs=SourceObservation(url=FEED,success=True,kind=SourceKind.RSS,parser_id="rss",parser_version=1,
+                          articles_found=5,dated_articles=5,recent_articles=3)
+    ref=SourceDiscovery(articles=rows,observations=[obs],source_articles={FEED:rows},truncated=True)
+    async def explore(*a,**kw):
+        return ref,ScanMetrics(),ROOT,None,None,False
+    monkeypatch.setattr(sl,"explore",explore)
+    profile=SiteProfile(ROOT,learned_window_hours=24,sources=(
+        SourcePlan(FEED,SourceKind.RSS,"rss",role=PlanRole.PRIMARY,observed_window_hours=125,date_quality=1),))
+    monkeypatch.setattr(sl,"choose_profile",lambda *a:profile)
+    def handler(req):
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        assert str(req.url)==FEED
+        return httpx.Response(200,text=feed())
+    transport=httpx.MockTransport(handler)
+    db=tmp_path/"partial.sqlite3"
+    evidence=await sl.train_site(ROOT,(24,),path=db,now=NOW,accept_provisional=True,transport=transport)
+    assert not evidence["windows"][0]["activated"]
+    assert evidence["windows"][0]["partial_saved"],json.dumps(evidence)
+    assert sl.lookup_plan(ROOT,24,db)[0] is None
+    plan,proof=sl.lookup_partial_plan(ROOT,24,db)
+    assert proof["status"]=="partial_saved"
+    result,_,_,_=await sl.replay(plan,24,NOW,transport=transport)
+    sl.mark_partial(result)
+    assert result.report.status=="learned_partial_results"
+    assert result.report.incomplete and result.report.coverage_status=="unverified"
+    assert len(result.report.confirmed)==2
+    refreshed=await sl.refresh_site(ROOT,(24,),path=db,now=NOW,transport=transport)
+    assert refreshed["windows"][0]["confirmed"]==2
+    assert not refreshed["windows"][0]["healthy"]
+    # A later strict training must not revive the partial route.
+    await sl.train_site(ROOT,(24,),path=db,now=NOW,accept_provisional=False,transport=transport)
+    assert sl.lookup_partial_plan(ROOT,24,db) is None
