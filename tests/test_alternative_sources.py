@@ -322,6 +322,10 @@ async def test_reviewed_gazeta_feed_only_when_robots_permit(allowed):
             return httpx.Response(200,text="User-agent: *\n"+("Allow: /" if allowed else "Disallow: /export/"))
         if req.url.path=="/":
             return httpx.Response(200,text="<html><body>News</body></html>")
+        # Ordinary homepage discovery can probe the standard sitemap URL
+        # to establish canonical origin when no sources are advertised.
+        if req.url.path=="/sitemap.xml":
+            return httpx.Response(404)
         if str(req.url)==endpoint and allowed:
             return httpx.Response(200,content=('<?xml version="1.0" encoding="windows-1251"?><rss><channel>'
                 '<item><title>Новости</title><link>http://www.gazeta.ru/news/1.shtml</link>'
