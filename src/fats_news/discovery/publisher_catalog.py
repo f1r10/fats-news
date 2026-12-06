@@ -73,7 +73,7 @@ def catalog_sources(policy, *, path=None, listing=False):
     found = []
     for value in values:
         try:
-            url = public_url(value, endpoint=True)
+            url = public_url(value, endpoint=not listing)
         except (ValueError, UnicodeError):
             continue
         if not policy.in_scope(url):

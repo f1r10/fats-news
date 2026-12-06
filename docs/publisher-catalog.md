@@ -31,7 +31,7 @@ After reviewing the initial results and permissions, omit `--limit` to process t
 
 ## Imported listing fallbacks
 
-News Gatherer `listing_poll.urls` are imported as separate, bounded `listing_sources` hints (up to four non-root URLs per exact origin). When structured discovery produces no confirmed recent news, these URLs are tried with the existing HTML listing parser and shared article-request budget. They do not execute external parser code, override publication timestamps or bypass robots. Listing snapshots cannot prove completeness. Old catalogs without this optional field remain compatible. The source archive is processed locally and is not committed to the repository.
+News Gatherer `listing_poll.urls` are imported as separate, bounded `listing_sources` hints (up to four URLs per exact origin, including the homepage when explicitly listed). When structured discovery produces no confirmed recent news, these URLs are tried with the existing HTML listing parser and shared article-request budget. They do not execute external parser code, override publication timestamps or bypass robots. Listing snapshots cannot prove completeness. Old catalogs without this optional field remain compatible. The source archive is processed locally and is not committed to the repository.
 
 To import only the supplied archive without downloading more directories or requiring exactly 1000 candidates:
 
@@ -42,3 +42,5 @@ uv run python tools/build_publisher_catalog.py --archive ~/news-gatherer-source.
 This produces a local candidate catalog. Review the queue and publisher access policies before running validation.
 
 On optimized discovery, catalog listing roots now run in bounded early batches rather than waiting until sitemap traversal finishes. They share the original hard HTTP, document, byte, deadline and article budgets; reference/audit scans retain broad ordering. This protects a known route from archive starvation without claiming that a partial inventory is complete. A failed early listing is not immediately requested again in the fallback phase.
+
+The importer now selects the authoritative top-level `profiles/` directory (or a single repository-wrapper directory containing it). Nested scratch/profile-generation work trees are ignored, including their stale source hints. General news listing URLs and the homepage are preferred over narrower sections within the four-listing cap. Rebuild a previously imported catalog to remove stale hints; the new archive-only queue may be smaller because draft-only publishers are excluded.

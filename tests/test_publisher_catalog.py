@@ -145,7 +145,7 @@ def test_archive_listing_hints_are_bounded_and_policy_checked(tmp_path):
     payload = builder.build(1)
     assert payload['sites'][ROOT]['sources'] == []
     assert payload['sites'][ROOT]['listing_sources'] == [
-        ROOT + 'private/news', ROOT + 'latest', ROOT + 'world', ROOT + 'local',
+        ROOT + 'latest', ROOT, ROOT + 'private/news', ROOT + 'world',
     ]
     catalog = tmp_path / 'catalog.json'
     atomic_json(catalog, payload)
@@ -155,7 +155,7 @@ def test_archive_listing_hints_are_bounded_and_policy_checked(tmp_path):
     policy = AccessPolicy(ROOT, robots, True)
     assert catalog_sources(policy, path=catalog) == []
     assert catalog_sources(policy, path=catalog, listing=True) == [
-        ROOT + 'latest', ROOT + 'world', ROOT + 'local',
+        ROOT + 'latest', ROOT, ROOT + 'world',
     ]
     policy.allowed = False
     assert catalog_sources(policy, path=catalog, listing=True) == []
@@ -248,3 +248,40 @@ async def test_catalog_listing_not_starved_by_sitemap_inventory(tmp_path, monkey
     assert all(calls.index(listing) < i for i, url in enumerate(calls) if '/archive-' in url)
     assert result.report.incomplete
     assert result.report.coverage_status == 'unverified'
+
+
+@pytest.mark.parametrize('prefix', ['', 'repository-main/'])
+def test_authoritative_archive_profiles_exclude_scratch_trees(tmp_path, prefix):
+    path = tmp_path / 'archive.zip'
+    with ZipFile(path, 'w') as archive:
+        def profile(source):
+            return json.dumps({'base_url': ROOT, 'strategies': {'new': [
+                {'type': 'feed', 'url': ROOT + source},
+            ]}})
+        archive.writestr(prefix + 'profiles/site.json', profile('old.xml'))
+        archive.writestr(prefix + 'profiles/overrides/site.json', json.dumps({
+            'strategies': {'new': [{'type': 'feed', 'url': ROOT + 'current.xml'}]},
+        }))
+        archive.writestr(prefix + '.claude/work/new-sources/profiles/site.json', profile('stale.xml'))
+        archive.writestr(prefix + '.claude/work/new-sources/profiles/scratch.json',
+                         json.dumps({'base_url': 'https://scratch.example.net/'}))
+    b = CatalogBuilder()
+    b.news_gatherer(path)
+    payload = b.build(1)
+    assert payload['queue'] == [ROOT]
+    assert payload['sites'][ROOT]['sources'] == [ROOT + 'current.xml']
+    assert payload['sources'][0]['profile_count'] == 1
+
+
+def test_archive_listing_prefers_general_and_homepage(tmp_path):
+    path = tmp_path / 'archive.zip'
+    with ZipFile(path, 'w') as archive:
+        archive.writestr('profiles/site.json', json.dumps({'base_url': ROOT, 'strategies': {
+            'new': [{'type': 'listing_poll', 'urls': [ROOT + f'section/{i}' for i in range(8)]
+                     + [ROOT, ROOT + 'butun-xeberler']}],
+        }}))
+    b = CatalogBuilder()
+    b.news_gatherer(path)
+    assert b.build(1)['sites'][ROOT]['listing_sources'] == [
+        ROOT + 'butun-xeberler', ROOT, ROOT + 'section/0', ROOT + 'section/1',
+    ]

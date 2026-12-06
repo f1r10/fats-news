@@ -128,7 +128,7 @@ class CatalogBuilder:
         candidates.extend((value, 'listing_sources', MAX_LISTING_HINTS) for value in listings)
         for value, field, limit in candidates:
             try:
-                endpoint = public_url(value, endpoint=True)
+                endpoint = public_url(value, endpoint=field == 'sources')
                 endpoint_root = canonical_root(endpoint)
                 # Restrict automatic hints to same origin or the narrow
                 # www/apex, HTTP-to-HTTPS canonical family. Each endpoint
@@ -192,11 +192,22 @@ class CatalogBuilder:
             names = archive.namelist()
             if len(names) > 20000 or len(names) != len(set(names)):
                 raise ValueError('Too many or duplicate archive entries')
-            profiles = []
+            # Read the authoritative profile directory only. Development
+            # scratch trees (e.g. .claude/work/.../profiles) may contain
+            # stale strategies that the final overrides deliberately removed.
+            groups = {}
             for name in names:
                 parts = PurePosixPath(name).parts
-                if len(parts) >= 2 and parts[-2] == 'profiles' and parts[-1].endswith('.json'):
-                    profiles.append(name)
+                if (len(parts) in (2, 3) and parts[-2] == 'profiles'
+                        and parts[-1].endswith('.json')
+                        and all(p not in ('..', '/') and not p.startswith('.') for p in parts)):
+                    groups.setdefault(str(PurePosixPath(name).parent), []).append(name)
+            if 'profiles' in groups:
+                profiles = groups['profiles']
+            elif len(groups) == 1:
+                profiles = next(iter(groups.values()))
+            else:
+                raise ValueError('Expected one authoritative profiles directory in the archive')
             def read_json(name):
                 info = archive.getinfo(name)
                 if info.file_size > 2 * 1024 * 1024:
@@ -227,10 +238,19 @@ class CatalogBuilder:
                         if isinstance(urls, list):
                             for url in urls:
                                 try:
-                                    listings.append(public_url(url, endpoint=True))
+                                    listings.append(public_url(url))
                                 except (ValueError, UnicodeError):
                                     # One malformed listing must not discard the whole profile.
                                     self.skipped += 1
+                    # Preserve general news indexes and the homepage ahead
+                    # of narrower sections when a profile exceeds the cap.
+                    def listing_rank(url):
+                        path = urlsplit(url).path.strip('/').lower()
+                        if path in ('news', 'latest', 'latest-news', 'short_news',
+                                    'all-news', 'butun-xeberler', 'son-xeberler'):
+                            return 0
+                        return 1 if not path and not urlsplit(url).query else 2
+                    listings.sort(key=listing_rank)
                     self.add(profile.get('base_url'), sources, 'local-news-gatherer-profile',
                              listings=listings)
                 except (ValueError, KeyError, TypeError, UnicodeError):
