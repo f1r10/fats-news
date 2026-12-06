@@ -539,6 +539,8 @@ def conflict_diagnostics(discovery,hours,now):
     fields=Counter()
     sources=Counter()
     offsets=Counter()
+    micros=Counter()
+    pairs=Counter()
     for article in window_conflicts(discovery,hours,now):
         entries=[e for e in article.metadata.get("publication_evidence",()) if isinstance(e,dict)]
         labels=set()
@@ -554,8 +556,19 @@ def conflict_diagnostics(discovery,hours,now):
                       if (p:=parse_publication_date(raw)) is not None})
         if len(dates)>1:
             offsets.update({int((dates[i]-dates[i-1]).total_seconds()) for i in range(1,len(dates))})
+            micros.update({(dates[i]-dates[i-1])//timedelta(microseconds=1) for i in range(1,len(dates))})
+        # Pair evidence by field, preserving signed offset and subsecond
+        # precision. Bound input even for malformed publisher metadata.
+        field_stamps=sorted({(e["field"][:100],stamp) for e in entries[:32]
+                             if isinstance(e.get("field"),str) and (stamp:=parse_publication_date(e.get("value"))) is not None})
+        pairs.update({(left,right,(b-a)//timedelta(microseconds=1))
+                      for i,(left,a) in enumerate(field_stamps)
+                      for right,b in field_stamps[i+1:] if left!=right})
     return {"fields":dict(fields.most_common(12)),"sources":dict(sources.most_common(12)),
-            "timestamp_difference_seconds":{str(k):v for k,v in offsets.most_common(12)}}
+            "timestamp_difference_seconds":{str(k):v for k,v in offsets.most_common(12)},
+            "timestamp_difference_microseconds":{str(k):v for k,v in micros.most_common(12)},
+            "field_pair_offsets":[{"from":left,"to":right,"difference_microseconds":delta,"articles":count}
+                                  for (left,right,delta),count in pairs.most_common(24)]}
 
 
 async def corroborate(discovery,client,policy,profile,hours,now,*,deep=False):

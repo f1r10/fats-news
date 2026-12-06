@@ -799,3 +799,61 @@ async def test_unresolved_conflict_can_save_only_explicit_partial(tmp_path,monke
     assert result.report.status=="learned_partial_results" and result.report.incomplete
     await sl.train_site(ROOT,(24,),path=db,now=NOW,accept_provisional=False,transport=transport)
     assert sl.lookup_partial_plan(ROOT,24,db) is None
+
+
+def test_article_precision_consensus_survives_merge_but_not_real_conflict():
+    from fats_news.parsers.article import parse_article_html
+    from fats_news.parsers.merge import merge_articles
+    from fats_news.core.models import Article
+    from datetime import timedelta
+    url=ROOT+"news/precision"
+    body=b'<html><head><script type="application/ld+json">{"@type":"NewsArticle","datePublished":"2026-12-06T16:30:00.123Z"}</script><meta property="article:published_time" content="2026-12-06T16:30:00Z"></head><body><h1>Story</h1></body></html>'
+    a=parse_article_html(body,url)
+    assert a.published_at.microsecond==123000
+    assert len(a.metadata["publication_evidence"])==2
+    assert merge_articles([a])[0].published_at==a.published_at
+    assert merge_articles([a,Article(url,published_at=a.published_at.replace(microsecond=0))])[0].published_at==a.published_at
+    contradictory=merge_articles([a,Article(url,published_at=a.published_at+timedelta(seconds=31))])[0]
+    assert contradictory.published_at is None and contradictory.metadata["publication_conflict"]
+    b=parse_article_html(body.replace(b'16:30:00Z',b'16:30:00.456Z'),url)
+    assert b.published_at is None and b.metadata["publication_conflict"]
+
+
+@pytest.mark.asyncio
+async def test_page_precision_can_corroborate_second_aligned_feed_candidate():
+    from fats_news.brain.site_learning import replay
+    from fats_news.brain.models import SiteProfile,SourcePlan
+    from fats_news.core.models import SourceKind
+    second=ROOT+"second.xml"
+    def handler(req):
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if str(req.url)==FEED:
+            return httpx.Response(200,text=feed())
+        if str(req.url)==second:
+            return httpx.Response(200,text=feed().replace("16:30:00","16:35:00"))
+        assert str(req.url)==ROOT+"news/recent"
+        return httpx.Response(200,text='<html><head><meta property="article:published_time" content="2026-12-06T16:30:00.123Z"></head><body><h1>Story</h1></body></html>')
+    profile=SiteProfile(ROOT,learned_window_hours=24,sources=(
+        SourcePlan(FEED,SourceKind.RSS,"rss"),SourcePlan(second,SourceKind.RSS,"rss")))
+    result,_,reason,horizon=await replay(profile,24,NOW,transport=httpx.MockTransport(handler))
+    assert reason is None and horizon,result.report.errors
+    item=next(a for a in result.report.confirmed if a.url==ROOT+"news/recent")
+    assert item.published_at.microsecond==123000
+    assert item.metadata["publication_resolution"]["method"]=="explicit_article_precision_corroboration"
+
+
+def test_conflict_diagnostics_preserves_signed_subsecond_offsets():
+    from fats_news.brain.site_learning import conflict_diagnostics
+    from fats_news.discovery.sources import SourceDiscovery
+    from fats_news.core.models import Article
+    from fats_news.parsers.merge import merge_articles
+    from datetime import timedelta
+    first=NOW-timedelta(minutes=10)
+    second=first+timedelta(microseconds=123000)
+    url=ROOT+"news/precision"
+    rows=[Article(url,published_at=first,metadata={"publication_field":"pubDate"}),
+          Article(url,published_at=second,metadata={"publication_field":"jsonld:datePublished"})]
+    result=conflict_diagnostics(SourceDiscovery(articles=merge_articles(rows)),24,NOW)
+    assert result["timestamp_difference_microseconds"]=={"123000":1}
+    assert result["field_pair_offsets"]==[{"from":"jsonld:datePublished","to":"pubDate","difference_microseconds":-123000,"articles":1}]

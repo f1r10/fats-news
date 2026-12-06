@@ -153,6 +153,25 @@ def parse_publication_date(
         return None
 
 
+def second_precision_consensus(values):
+    """Match a second-aligned value to one finer value in that same second.
+
+    No rolling tolerance, rounding across a second, or reconciliation of
+    different fractional values. Call only for explicit publication evidence.
+    """
+    stamps=set(values)
+    if not stamps:
+        return None
+    if len(stamps)==1:
+        return next(iter(stamps))
+    if len(stamps)!=2:
+        return None
+    coarse,fine=sorted(stamps)
+    if coarse.microsecond==0 and fine.microsecond and fine.replace(microsecond=0)==coarse:
+        return fine
+    return None
+
+
 def classify_articles(
     articles: list[Article],
     *,

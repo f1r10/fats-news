@@ -7,6 +7,7 @@ from fats_news.brain.store import site_key
 
 from fats_news.parsers.dates import (
     parse_publication_date,
+    second_precision_consensus,
 )
 
 from fats_news.parsers.registry import (
@@ -430,17 +431,19 @@ def parse_article_html(
         ],
     }
 
-    if len(unique_dates) > 1:
-
-        article_metadata[
-            "publication_conflict"
-        ] = True
-
-    published_at = (
-        next(iter(unique_dates))
-        if len(unique_dates) == 1
-        else None
-    )
+    published_at = next(iter(unique_dates)) if len(unique_dates)==1 else None
+    if len(unique_dates)>1:
+        strong={"jsonld:datePublished","og:article:published_time","microdata:datePublished"}
+        fields={field for field,_ in dates}
+        # Require two distinct explicit publication fields on the same
+        # article page, not just arbitrary timestamps from unrelated cards.
+        if len(fields)>=2 and fields<=strong:
+            published_at=second_precision_consensus(unique_dates)
+        if published_at is None:
+            article_metadata["publication_conflict"]=True
+        else:
+            article_metadata["publication_precision_consensus"]="same_second_coarse_and_fine"
+            article_metadata["publication_precision_candidates"]=sorted(d.isoformat() for d in unique_dates)
 
     return Article(
         url=canonical,

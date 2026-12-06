@@ -213,7 +213,7 @@ async def resolve_publication_conflicts(client, policy, profile, articles, *, ch
     """
     from dataclasses import replace
     from datetime import timedelta
-    from fats_news.parsers.dates import parse_publication_date
+    from fats_news.parsers.dates import parse_publication_date, second_precision_consensus
     from fats_news.parsers.merge import merge_articles
 
     cutoff = checked_at - timedelta(hours=hours)
@@ -262,11 +262,14 @@ async def resolve_publication_conflicts(client, policy, profile, articles, *, ch
         date = parse_publication_date(verified.published_at)
         evidence = verified.metadata.get('publication_evidence', ())
         explicit = any(e.get('field') in strong and parse_publication_date(e.get('value')) == date for e in evidence)
-        if date is not None and date in candidates(article) and explicit and not verified.metadata.get('publication_conflict'):
+        same_second=bool(date is not None and any(second_precision_consensus({date,stamp}) is not None
+                            for stamp in candidates(article)))
+        if date is not None and same_second and explicit and not verified.metadata.get('publication_conflict'):
             metadata = dict(combined.metadata)
             metadata.pop('publication_conflict', None)
             metadata['publication_conflict_resolved'] = True
-            metadata['publication_resolution'] = {'source_document': verified.url, 'value': date.isoformat(), 'method': 'explicit_article_corroboration'}
+            metadata['publication_resolution'] = {'source_document': verified.url, 'value': date.isoformat(), 'method': 'explicit_article_corroboration' if date in candidates(article)
+                else 'explicit_article_precision_corroboration'}
             combined = replace(combined, published_at=date, metadata=metadata)
         resolved.append(combined)
     return resolved, errors
