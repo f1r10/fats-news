@@ -57,3 +57,9 @@ def test_reviewed_listing_precedes_currency(tmp_path):
     entry = builder.build(1)['sites'][root]
     assert entry['listing_sources'][:2] == [root+'Today', root+'channel/news']
     assert 'reviewed-public-listing' in entry['provenance']
+
+
+def test_html_decoder_respects_declared_legacy_encoding():
+    from fats_news.parsers.html_dom import html_document
+    markup = '<html><head><meta charset="windows-1251"></head><body><h1>Новости</h1></body></html>'
+    assert html_document(markup.encode('cp1251')).xpath('//h1')[0].text == 'Новости'

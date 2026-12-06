@@ -1,6 +1,6 @@
 import json
 
-from lxml import html
+from fats_news.parsers.html_dom import html_document
 
 from fats_news.core.models import Article
 from fats_news.brain.store import site_key
@@ -139,14 +139,7 @@ def parse_article_html(
 
     try:
 
-        document = html.fromstring(
-            body,
-
-            parser=html.HTMLParser(
-                recover=True,
-                no_network=True,
-            ),
-        )
+        document = html_document(body)
 
     except (ValueError, TypeError):
         return None

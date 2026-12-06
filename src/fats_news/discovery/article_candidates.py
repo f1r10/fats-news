@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from urllib.parse import urlsplit, unquote_plus
 
-from lxml import html
+from fats_news.parsers.html_dom import html_document
 
 from fats_news.brain.models import SiteProfile
 
@@ -69,14 +69,7 @@ def extract_html_links(
 
     try:
 
-        document = html.fromstring(
-            body,
-
-            parser=html.HTMLParser(
-                recover=True,
-                no_network=True,
-            ),
-        )
+        document = html_document(body)
 
     except (ValueError, TypeError):
 
@@ -278,7 +271,7 @@ def rank_candidates(
 
 def advertised_html_next(body: bytes, base_url: str) -> list[str]:
     """Only explicit publisher navigation, never guessed page parameters."""
-    document = html.fromstring(body, parser=html.HTMLParser(no_network=True, recover=True))
+    document = html_document(body)
     return list(dict.fromkeys(
         url for node in document.xpath("//a[@href][@rel] | //link[@href][@rel]")
         if "next" in node.get("rel", "").lower().split()

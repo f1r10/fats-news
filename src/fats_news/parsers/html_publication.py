@@ -7,7 +7,7 @@ from persiantools.jdatetime import JalaliDate
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from lxml import html
+from fats_news.parsers.html_dom import html_document
 
 from fats_news.core.models import Article
 from fats_news.parsers.dates import parse_publication_date, parse_display_timestamp
@@ -304,7 +304,7 @@ def listing_jsonld(document, base_url):
 
 def parse_listing_html(body, base_url):
 
-    document = html.fromstring(body)
+    document = html_document(body)
 
     found = listing_jsonld(document, base_url)
 
