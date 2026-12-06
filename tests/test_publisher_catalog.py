@@ -285,3 +285,44 @@ def test_archive_listing_prefers_general_and_homepage(tmp_path):
     assert b.build(1)['sites'][ROOT]['listing_sources'] == [
         ROOT + 'butun-xeberler', ROOT, ROOT + 'section/0', ROOT + 'section/1',
     ]
+
+
+@pytest.mark.asyncio
+async def test_undated_news_sitemap_recovery_uses_article_publication(tmp_path, monkeypatch):
+    catalog = tmp_path / 'catalog.json'
+    sitemap = ROOT + 'news-sitemap.xml'
+    article = ROOT + 'news/confirmed'
+    unknown = ROOT + 'news/unknown'
+    atomic_json(catalog, {'schema_version': 1, 'sites': {
+        ROOT: {'sources': [sitemap]},
+    }})
+    monkeypatch.setenv('FAST_NEWS_PUBLISHER_CATALOG', str(catalog))
+    calls = []
+
+    def handler(req):
+        calls.append(str(req.url))
+        if req.url.path == '/robots.txt':
+            return httpx.Response(200, text='User-agent: *\nAllow: /\n')
+        if req.url.path == '/':
+            return httpx.Response(200, text='<html><body>News</body></html>')
+        if str(req.url) == sitemap:
+            entries = ''.join(f'<url><loc>{u}</loc><lastmod>2026-12-05T19:00:00Z</lastmod>'
+                              f'<news:news><news:title>A news article</news:title></news:news></url>'
+                              for u in (article, unknown))
+            return httpx.Response(200, text='<urlset xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">'
+                                  + entries + '</urlset>')
+        if str(req.url) in (article, unknown):
+            date = '"datePublished":"2026-12-05T18:00:00Z",' if str(req.url) == article else '"dateModified":"2026-12-05T18:00:00Z",'
+            return httpx.Response(200, text='<html><head><script type="application/ld+json">'
+                '{"@context":"https://schema.org","@type":"NewsArticle",'
+                + date + '"headline":"A news article","url":"' + str(req.url)
+                + '"}</script></head><body><h1>A news article</h1></body></html>')
+        return httpx.Response(404)
+
+    engine = NewsEngine(brain=BrainStore(tmp_path / 'brain.sqlite3'),
+                        transport=httpx.MockTransport(handler))
+    result = await engine.scan(ROOT, hours=24, now=NOW)
+    assert article in calls and unknown in calls
+    assert {a.url for a in result.report.confirmed} == {article}
+    assert result.report.coverage_status == 'unverified'
+    assert any(a.url == unknown and a.published_at is None for a in result.report.articles)

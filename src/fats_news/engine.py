@@ -520,11 +520,16 @@ class NewsEngine:
                     item.url
                     for item in result.observations
                     if item.success
-                    and item.kind == SourceKind.URL_SITEMAP
+                    and (item.kind == SourceKind.URL_SITEMAP
+                         or (item.kind == SourceKind.NEWS_SITEMAP
+                             and item.articles_found > item.dated_articles))
                     and item.items_found > 0
+                    and homepage.policy.in_scope(item.url)
                 ),
-                key=lambda url: source_priority(
-                    url, checked_at, hours
+                key=lambda url: (
+                    any(obs.url == url and obs.kind == SourceKind.NEWS_SITEMAP
+                        for obs in result.observations),
+                    source_priority(url, checked_at, hours),
                 ),
                 reverse=True,
             )

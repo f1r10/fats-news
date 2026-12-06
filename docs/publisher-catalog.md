@@ -48,3 +48,5 @@ The importer now selects the authoritative top-level `profiles/` directory (or a
 ### Large undated sitemap families
 
 Optimized discovery samples large numbered or query-paginated sitemap families (at least 12 advertised siblings). After three successful ordinary undated maps, the remaining non-fresh, non-root siblings may be deferred, provided no informative member was observed. Separate category parameters and origins retain separate quotas. No URL is synthesized, all discovered index edges are retained, and the result remains incomplete with unverified coverage. Explicit broad reference scans still visit the advertised inventory within their own budgets.
+
+Undated news sitemap entries are eligible for the existing bounded article-metadata fallback when structured discovery has no confirmed recent news. The parser verifies publication fields on the linked article, rather than treating sitemap lastmod or article modification dates as publication timestamps. Unknown dates remain unknown; the learned HTML extraction route remains provisional.

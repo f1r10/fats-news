@@ -576,6 +576,7 @@ async def fetch_source(
 
         if html_budget and document.kind in (
             SourceKind.URL_SITEMAP,
+            SourceKind.NEWS_SITEMAP,
             SourceKind.HTML_LISTING,
         ):
 
@@ -1165,7 +1166,7 @@ async def discover_sources(
                 family = sitemap_sample_family(obs.url)
                 if family is None or not obs.success:
                     continue
-                if obs.kind == SourceKind.URL_SITEMAP and obs.items_found and not obs.dated_articles:
+                if obs.kind in (SourceKind.URL_SITEMAP, SourceKind.NEWS_SITEMAP) and obs.items_found and not obs.dated_articles:
                     ordinary_samples[family] += 1
                 else:
                     informative_families.add(family)
