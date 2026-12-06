@@ -299,7 +299,7 @@ async def extract_article_cohort(client, policy, cohort, budget, *, articles=(),
     membership = {}
     queues = []
     for observation, doc in sorted(cohort, key=lambda x: x[0].url):
-        pending = {u: None for raw in [a.url for a in doc.articles if a.published_at is None] + doc.links
+        pending = {u: None for raw in [a.url for a in doc.articles if a.published_at is None or a.metadata.get("metadata_cache")] + doc.links
                    if (u := normalize_candidate(raw, policy.root_url)) and u not in dated and policy.permits(u)}
         membership[observation.url] = pending
         ranked = rank_candidates((u for u in pending if u not in budget.seen), baseline, lastmods=doc.lastmods, limit=slots, checked_at=checked_at, hours=hours)

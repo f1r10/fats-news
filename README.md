@@ -2,7 +2,7 @@
 
 **Adaptive news URL discovery with persistent source intelligence.**
 
-![Python](https://img.shields.io/badge/Python-3.13%2B-blue) ![Release](https://img.shields.io/badge/version-0.9.0b1-orange) ![Tests](https://img.shields.io/badge/regression-390%20passed-brightgreen) ![Storage](https://img.shields.io/badge/Brain-SQLite-blue)
+![Python](https://img.shields.io/badge/Python-3.13%2B-blue) ![Release](https://img.shields.io/badge/version-0.9.0b1-orange) ![Storage](https://img.shields.io/badge/Brain-SQLite-blue)
 
 Fast News is a local command-line tool that discovers recently published news URLs from a publisher's website. Give it a website and a publication window; it discovers suitable sources, verifies publication dates, removes duplicate URLs and learns which sources are useful for future scans.
 
@@ -82,6 +82,33 @@ uv run fast-news https://publisher.example/
 ```
 
 Run the same command again to benefit from the learned strategy. No separate training command is necessary. A successful discovery may save a profile automatically; an unsuccessful or incomplete scan may not.
+
+### Explicit site learning (release candidate)
+
+For repeated monitoring, train once, then use ordinary scans without broad rediscovery:
+
+```bash
+uv run fast-news site-learn https://publisher.example/ --deep --windows 1,24,72 --confirm-authorized --accept-provisional
+uv run fast-news https://publisher.example/ --time 24
+uv run fast-news site-learn --inventory
+```
+
+For a list of authorized publishers, put one origin per line in domains.txt:
+
+```bash
+uv run fast-news site-learn --domains-file domains.txt --workers 3 --deep --windows 1,24,72 --confirm-authorized --accept-provisional --summary
+uv run fast-news site-learn --domains-file domains.txt --workers 3 --refresh --windows 1,24,72 --confirm-authorized --summary
+```
+
+An active provisional plan matches an observed reference, not necessarily all published news. Partial plans are labelled incomplete. Transient learning errors retain earlier plans; every execution checks current publisher policy. Short-lived metadata is stored separately from the strategy DB and can be disabled with FAST_NEWS_DISABLE_METADATA_CACHE=1. No paid APIs are required.
+
+Independent release acceptance (exit 2 if any requested window fails):
+
+```bash
+uv run python tools/site_learn_acceptance.py --domains-file domains.txt --windows 1,24,72 --confirm-authorized
+```
+
+The gate requires a usable independent reference, at least 99% observed recall, no date conflicts, a healthy temporal horizon, and the configured latency/request budgets. It deliberately fails incomplete references rather than certifying them. See [SITE-LEARN](docs/site-learn.md).
 
 ### Common commands
 

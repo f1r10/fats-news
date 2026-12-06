@@ -548,3 +548,42 @@ async def test_batch_isolates_publishers_and_deduplicates(tmp_path,monkeypatch):
         path=tmp_path/"batch.sqlite3",workers=2)
     assert result["publishers"]==3 and result["errors"]==1
     assert result["healthy_or_activated"]==2 and peak==2
+
+
+def test_compact_batch_keeps_status_and_metrics():
+    from fats_news.brain.site_learning import compact_batch
+    result=compact_batch({"publishers":1,"results":[{"origin":ROOT,"windows":[{
+        "hours":24,"activated":True,"status":"provisional_activated","replay_metrics":{"http_requests":3,"duration_ms":123.456},
+        "observed_recall":1.0,"excluded_from_normal_scan":[{"url":"verbose"}]}]}]})
+    row=result["results"][0]["windows"][0]
+    assert row["http_requests"]==3 and row["duration_ms"]==123.46
+    assert row["activated"] and row["observed_recall"]==1.0
+    assert "excluded_from_normal_scan" not in row
+
+
+@pytest.mark.asyncio
+async def test_independent_release_gate_rejects_incomplete_reference(tmp_path,monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from fats_news.brain.models import SiteProfile,SourcePlan
+    from fats_news.core.models import Article,SourceKind,ScanMetrics,DiscoveryReport
+    from fats_news.discovery.sources import SourceDiscovery
+    from types import SimpleNamespace
+    spec=importlib.util.spec_from_file_location("site_learn_acceptance",Path(__file__).resolve().parents[1]/"tools/site_learn_acceptance.py")
+    gate=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    profile=SiteProfile(ROOT,learned_window_hours=24,sources=(SourcePlan(FEED,SourceKind.RSS,"rss"),))
+    monkeypatch.setattr(gate,"lookup_plan",lambda *a:((profile,{}),{}))
+    article=Article(ROOT+"news/1",published_at=NOW)
+    reference=SourceDiscovery(articles=[article],truncated=True)
+    async def explore(*args,**kw):
+        return reference,ScanMetrics(),ROOT,None,None,False
+    async def replay(*args,**kw):
+        assert "cache_path" not in kw
+        report=DiscoveryReport(ROOT,NOW,24,articles=[article],metrics=ScanMetrics(http_requests=2,duration_ms=100))
+        return SimpleNamespace(report=report),SourceDiscovery(articles=[article]),None,True
+    monkeypatch.setattr(gate,"explore",explore)
+    monkeypatch.setattr(gate,"replay",replay)
+    result=await gate.check_site(ROOT,24,path=tmp_path/"db",now=NOW)
+    assert result["observed_recall"]==1.0 and not result["pass"]
+    assert not result["checks"]["reference_usable"]

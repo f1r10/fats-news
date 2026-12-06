@@ -201,6 +201,8 @@ def persist_study(path,origin,now,evidence,plans,partial=(),*,revoke_partial_win
     remains inspectable independently of the active plan.
     """
     with closing(connect(path)) as db, db:
+        # Serialize the timestamp check and all plan writes across processes.
+        db.execute("BEGIN IMMEDIATE")
         # A slower concurrent study must not overwrite newer evidence.
         previous=db.execute("SELECT checked_at FROM studies WHERE origin=?",(origin,)).fetchone()
         if previous and previous[0]>now.isoformat():
@@ -933,11 +935,24 @@ async def batch_sites(targets,windows,*,workers=3,refresh=False,path=None,deep=F
         "errors":sum("error" in r for r in results),"results":results}
 
 
+def compact_batch(evidence):
+    return {**{k:v for k,v in evidence.items() if k!="results"},
+        "results":[{"origin":r["origin"],**({"error":r["error"]} if "error" in r else {}),
+            "windows":[{k:v for k,v in w.items() if k in {
+                "hours","status","healthy","activated","partial","partial_saved","confirmed",
+                "reference_count","replay_count","observed_recall","date_conflicts",
+                "http_requests","duration_ms","metadata_cache_hits","live_horizon_support"}
+            }|({"http_requests":w["replay_metrics"]["http_requests"],
+                "duration_ms":round(w["replay_metrics"]["duration_ms"],2)} if "replay_metrics" in w else {})
+            for w in r["windows"]]} for r in evidence["results"]]}
+
+
 def main(argv=None):
     p=argparse.ArgumentParser(prog="fast-news site-learn",description=__doc__)
     p.add_argument("site",nargs="?")
     p.add_argument("--domains-file",type=Path,help="One publisher origin per line; # comments allowed")
     p.add_argument("--workers",type=int,default=3)
+    p.add_argument("--summary",action="store_true",help="Compact batch results; full learning evidence stays in SQLite")
     p.add_argument("--windows",default="1,24,72")
     p.add_argument("--confirm-authorized",action="store_true")
     p.add_argument("--accept-provisional",action="store_true",help="Activate a matching bounded replay even if reference coverage is incomplete")
@@ -968,7 +983,7 @@ def main(argv=None):
                      if line.strip() and not line.lstrip().startswith("#")]
             evidence=asyncio.run(batch_sites(targets,windows,workers=args.workers,refresh=args.refresh,
                 deep=args.deep,accept_provisional=args.accept_provisional,cache_path=cache_path))
-            print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
+            print(json.dumps(compact_batch(evidence) if args.summary else evidence,indent=2,ensure_ascii=False,default=str))
             return 0 if evidence["healthy_or_activated"]==evidence["requested_windows"] else 2
         if args.refresh:
             evidence=asyncio.run(refresh_site(args.site,windows,cache_path=cache_path))
