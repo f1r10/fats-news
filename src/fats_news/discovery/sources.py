@@ -36,6 +36,35 @@ def archive_series(value):
         return parsed.scheme, parsed.netloc, match[1], match[2], 'numbered'
     return None
 
+def sitemap_sample_family(url):
+    """Recognize advertised numbered sitemap siblings, never synthesize URLs.
+
+    Preserve origin, path and all other query parameters so categories and
+    editions do not share a sampling quota.
+    """
+    parsed = urlsplit(url)
+    if "sitemap" not in parsed.path.lower():
+        return None
+    if parsed.query:
+        try:
+            pairs = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
+        except ValueError:
+            return None
+        paging = [(key, value) for key, value in pairs
+                  if key.lower() in {"page", "pageindex", "pagenumber"}]
+        if len(paging) != 1 or not re.fullmatch(r"[0-9]{1,9}", paging[0][1]):
+            return None
+        key = paging[0][0]
+        other = tuple(sorted((k, v) for k, v in pairs if k != key))
+        return parsed.scheme, parsed.netloc, parsed.path, key, other
+    if archive_partition(url) is not None:
+        return None
+    match = re.fullmatch(r"(.*?)([0-9]{1,9})(\.xml(?:\.gz)?)", parsed.path, re.I)
+    if match:
+        return parsed.scheme, parsed.netloc, match[1], match[3], "numbered"
+    return None
+
+
 def source_priority(url, now, hours, lastmod=None):
     """Ranking heuristic; never a publication-date proof."""
 
@@ -768,6 +797,8 @@ async def discover_sources(
     deferred_temporal = set()
     deferred_unhealthy = set()
     deferred_costly = set()
+    deferred_sampled = set()
+    sitemap_children = set()
     hard_limit = adaptive_cap(
         max_sources, enabled=prefer_wordpress or not follow_indexes,
     )
@@ -860,6 +891,7 @@ async def discover_sources(
             return
 
         if follow_indexes and relation == "sitemap_child":
+            sitemap_children.add(url)
             partition = archive_partition(url)
             if partition is not None:
                 partition_keys[url] = partition
@@ -1115,6 +1147,42 @@ async def discover_sources(
                 if not queue:
                     break
 
+        # Sample only large, homogeneous advertised sitemap families.
+        # Three successful undated URL maps are evidence of extraction cost,
+        # not evidence that the remaining articles are old. Preserve every
+        # edge, flag provisional coverage and leave broad audit unchanged.
+        sampled_families = set()
+        if prefer_wordpress and follow_indexes and queue:
+            from collections import Counter
+            pending_families = Counter(
+                family for url in queue
+                if url in sitemap_children and not depths.get(url, 0)
+                and (family := sitemap_sample_family(url)) is not None
+            )
+            ordinary_samples = Counter()
+            informative_families = set()
+            for obs in result.observations:
+                family = sitemap_sample_family(obs.url)
+                if family is None or not obs.success:
+                    continue
+                if obs.kind == SourceKind.URL_SITEMAP and obs.items_found and not obs.dated_articles:
+                    ordinary_samples[family] += 1
+                else:
+                    informative_families.add(family)
+            sampled_families = {family for family, count in ordinary_samples.items()
+                                if count >= 3 and count + pending_families[family] >= 12
+                                and family not in informative_families}
+            deferred_sampled.update(
+                url for url in queue
+                if url in sitemap_children and url not in root_candidates
+                and url not in fresh_partitions and not depths.get(url, 0)
+                and sitemap_sample_family(url) in sampled_families
+            )
+            if deferred_sampled:
+                queue = deque(url for url in queue if url not in deferred_sampled)
+                if not queue:
+                    break
+
         def scheduling_priority(url):
             # Advertised roots and pagination first. A large dated archive
             # family must not starve independent feeds/indexes. Keep the
@@ -1160,7 +1228,7 @@ async def discover_sources(
         batch = []
 
         batch_limit = min(workers, remaining)
-        if follow_indexes and (adaptive or early_html or (prefer_wordpress and (partition_keys or any(archive_series(u) for u in queue)))):
+        if follow_indexes and (adaptive or early_html or (prefer_wordpress and (partition_keys or any(archive_series(u) or sitemap_sample_family(u) for u in queue)))):
             batch_limit = min(batch_limit, 3)
 
         # Evaluate the API before starting another archive batch.
@@ -1390,9 +1458,11 @@ async def discover_sources(
         result.pagination_incomplete = True
         result.errors.append("Pending pagination pages were not fetched")
 
-    result.truncated |= bool(queue or deferred_archives or deferred_temporal or deferred_unhealthy or deferred_costly or client.resource_limited or client.rate_limited(policy.root_url)
+    result.truncated |= bool(queue or deferred_archives or deferred_temporal or deferred_unhealthy or deferred_costly or deferred_sampled or client.resource_limited or client.rate_limited(policy.root_url)
                             or client.access_blocked(policy.root_url))
 
+    if deferred_sampled:
+        result.errors.append(f"Deferred {len(deferred_sampled)} sampled undated sitemap siblings; coverage is provisional")
     if deferred_temporal:
         result.errors.append(f"Deferred {len(deferred_temporal)} older temporal sibling sources; coverage is provisional")
     if deferred_unhealthy:

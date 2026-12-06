@@ -68,3 +68,50 @@ async def test_reference_keeps_explicit_budget(monkeypatch):
         result = await discover_sources(client, urls, AccessPolicy(root_url=ROOT, allowed=True), now=NOW, hours=24, max_sources=12, prefer_wordpress=False)
     assert len(result.executed_urls) == 12
     assert result.truncated
+
+
+def test_sample_family_keeps_category_and_edition_separate():
+    from fats_news.discovery.sources import sitemap_sample_family
+    a = ROOT + 'sitemap.xml?categoryid=25&pageIndex=1&pageSize=100'
+    b = ROOT + 'sitemap.xml?pageSize=100&pageIndex=2&categoryid=25'
+    c = ROOT + 'sitemap.xml?categoryid=27&pageIndex=1&pageSize=100'
+    assert sitemap_sample_family(a) == sitemap_sample_family(b)
+    assert sitemap_sample_family(a) != sitemap_sample_family(c)
+    assert sitemap_sample_family(ROOT+'sitemap_1015.xml') == sitemap_sample_family(ROOT+'sitemap_590.xml')
+    assert sitemap_sample_family(ROOT+'sitemap-2026-12.xml') is None
+    assert sitemap_sample_family(ROOT+'latest?page=1') is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('optimized', [True, False])
+async def test_large_undated_sitemap_family_bounded_only_in_optimized_scan(optimized):
+    index = ROOT + 'sitemap.xml'
+    children = [index + '?page=' + str(i) for i in range(1, 21)]
+    feed = ROOT + 'feed.xml'
+    calls = []
+
+    def handler(request):
+        url = str(request.url)
+        calls.append(url)
+        if url == index:
+            return httpx.Response(200, text='<sitemapindex>' + ''.join(
+                f'<sitemap><loc>{u}</loc></sitemap>' for u in children) + '</sitemapindex>')
+        if url in children:
+            i = children.index(url)
+            return httpx.Response(200, text=f'<urlset><url><loc>{ROOT}archive/story-{i}</loc></url></urlset>')
+        if url == feed:
+            return httpx.Response(200, text=f'<rss version="2.0"><channel><title>News</title>'
+                f'<item><title>Recent news</title><link>{ROOT}news/current</link>'
+                '<pubDate>Fri, 04 Dec 2026 19:00:00 GMT</pubDate></item></channel></rss>')
+        raise AssertionError(url)
+
+    async with HTTPClient(transport=httpx.MockTransport(handler)) as client:
+        result = await discover_sources(client, [index, feed], AccessPolicy(ROOT, allowed=True),
+                                        now=NOW, max_sources=30, prefer_wordpress=optimized)
+        assert not client.resource_limited
+    assert len(set(calls).intersection(children)) == (3 if optimized else 20)
+    assert any(a.url == ROOT+'news/current' for a in result.articles)
+    assert len([e for e in result.edges if e.relation == 'sitemap_child']) == 20
+    assert result.truncated is optimized
+    if optimized:
+        assert any('sampled undated sitemap siblings' in error for error in result.errors)
