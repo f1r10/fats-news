@@ -40,3 +40,5 @@ uv run python tools/build_publisher_catalog.py --archive ~/news-gatherer-source.
 ```
 
 This produces a local candidate catalog. Review the queue and publisher access policies before running validation.
+
+On optimized discovery, catalog listing roots now run in bounded early batches rather than waiting until sitemap traversal finishes. They share the original hard HTTP, document, byte, deadline and article budgets; reference/audit scans retain broad ordering. This protects a known route from archive starvation without claiming that a partial inventory is complete. A failed early listing is not immediately requested again in the fallback phase.

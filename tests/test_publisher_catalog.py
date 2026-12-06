@@ -208,3 +208,43 @@ def test_archive_only_all_candidates(tmp_path):
     payload = json.loads(destination.read_text())
     assert payload['queue'] == [ROOT]
     assert payload['sites'][ROOT]['sources'] == [ROOT + 'rss.xml']
+
+
+@pytest.mark.asyncio
+async def test_catalog_listing_not_starved_by_sitemap_inventory(tmp_path, monkeypatch):
+    catalog = tmp_path / 'catalog.json'
+    listing = ROOT + 'opaque-list'
+    index = ROOT + 'sitemap.xml'
+    atomic_json(catalog, {'schema_version': 1, 'sites': {
+        ROOT: {'sources': [index], 'listing_sources': [listing]},
+    }})
+    monkeypatch.setenv('FAST_NEWS_PUBLISHER_CATALOG', str(catalog))
+    calls = []
+
+    def handler(req):
+        calls.append(str(req.url))
+        if req.url.path == '/robots.txt':
+            return httpx.Response(200, text=f'User-agent: *\nAllow: /\nSitemap: {index}\n')
+        if req.url.path == '/':
+            return httpx.Response(200, text='<html><body>News</body></html>')
+        if str(req.url) == index:
+            children = ''.join(f'<sitemap><loc>{ROOT}archive-{i}.xml</loc></sitemap>' for i in range(1, 25))
+            return httpx.Response(200, text=f'<sitemapindex>{children}</sitemapindex>')
+        if str(req.url) == listing:
+            cards = ''.join(f'<article><h2><a href="/news/story-{i}">Confirmed news story {i}</a></h2>'
+                            '<time datetime="2026-12-05T18:00:00Z">18:00</time></article>' for i in range(2))
+            return httpx.Response(200, text=f'<html><body>{cards}</body></html>',
+                                  headers={'content-type': 'text/html'})
+        if req.url.path.startswith('/archive-'):
+            return httpx.Response(200, text='<urlset/>')
+        return httpx.Response(404)
+
+    engine = NewsEngine(brain=BrainStore(tmp_path / 'brain.sqlite3'),
+                        transport=httpx.MockTransport(handler),
+                        max_source_documents=8)
+    result = await engine.scan(ROOT, hours=24, now=NOW)
+    assert {a.url for a in result.report.confirmed} == {ROOT+'news/story-0', ROOT+'news/story-1'}
+    assert calls.count(listing) == 1
+    assert all(calls.index(listing) < i for i, url in enumerate(calls) if '/archive-' in url)
+    assert result.report.incomplete
+    assert result.report.coverage_status == 'unverified'

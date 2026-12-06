@@ -723,6 +723,8 @@ async def discover_sources(
     html_listing_urls: set[str] | None = None,
     prefer_wordpress: bool = False,
     expand_inventory_urls: tuple[str, ...] = (),
+    early_listing_urls: set[str] | None = None,
+    preferred_root_urls: set[str] | None = None,
 ) -> SourceDiscovery:
 
     if hours <= 0:
@@ -806,6 +808,11 @@ async def discover_sources(
         if policy.permits(url)
     ]
 
+    # Explicit, policy-permitted catalog hints only. These are scheduling
+    # priorities, not coverage guarantees or permission overrides.
+    early_html = set(active_html).intersection(early_listing_urls or ()) if prefer_wordpress and follow_indexes else set()
+    preferred_roots = root_candidates.intersection(preferred_root_urls or ()) if prefer_wordpress and follow_indexes else set()
+
     html_budgets = {}
     article_request_budget = None
     html_cohort = []
@@ -822,7 +829,7 @@ async def discover_sources(
         each, remainder = divmod(budget, len(active_html))
 
         html_budgets = {
-            url: (budget if len(active_html) > 1 else each + int(index < remainder))
+            url: (each + int(index < remainder) if url in early_html or len(active_html) == 1 else budget)
             for index, url in enumerate(active_html)
         }
         from fats_news.discovery.articles import ArticleRequestBudget
@@ -1118,6 +1125,10 @@ async def discover_sources(
                     return (3, priorities[url])
                 if url == wordpress_endpoint:
                     return (4, priorities[url])
+                if url in preferred_roots and url not in early_html and part is None:
+                    return (2.8, priorities[url])
+                if url in early_html:
+                    return (2.5, priorities[url])
                 if url in root_candidates and part is None:
                     return (2, priorities[url])
                 if ((part is None and archive_series(url) is None) or
@@ -1149,7 +1160,7 @@ async def discover_sources(
         batch = []
 
         batch_limit = min(workers, remaining)
-        if follow_indexes and (adaptive or (prefer_wordpress and (partition_keys or any(archive_series(u) for u in queue)))):
+        if follow_indexes and (adaptive or early_html or (prefer_wordpress and (partition_keys or any(archive_series(u) for u in queue)))):
             batch_limit = min(batch_limit, 3)
 
         # Evaluate the API before starting another archive batch.
@@ -1191,7 +1202,7 @@ async def discover_sources(
                     html_profile=html_profile,
                     html_budget=html_budgets.get(url, 0),
                     article_request_budget=article_request_budget,
-                    defer_html=len(active_html) > 1,
+                    defer_html=len(active_html) > 1 and url not in early_html,
                 )
 
         fetched = await asyncio.gather(*(fetch_scheduled(url) for url in batch))
@@ -1264,7 +1275,7 @@ async def discover_sources(
                     )
                 )
 
-            if len(active_html) > 1 and observation.url in html_budgets and document.kind == SourceKind.HTML_LISTING:
+            if len(active_html) > 1 and observation.url in html_budgets and observation.url not in early_html and document.kind == SourceKind.HTML_LISTING:
                 html_cohort.append((observation, document))
 
             result.articles.extend(

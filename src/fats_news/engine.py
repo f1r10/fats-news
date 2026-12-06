@@ -290,11 +290,20 @@ class NewsEngine:
             # Invalid optional catalog data must not prevent ordinary discovery.
             hints = []
             homepage.errors.append(f"Publisher catalog: {exc}")
+        try:
+            catalog_listings = catalog_sources(homepage.policy, listing=True)
+        except (ValueError, OSError) as exc:
+            catalog_listings = []
+            homepage.errors.append(f"Publisher catalog listing hints: {exc}")
+        # A known listing must not wait until a large sitemap inventory has
+        # exhausted the shared budget. Explicit reference/audit runs retain
+        # their previous broad-discovery ordering.
+        early_listings = catalog_listings if prefer_wordpress else []
 
         result = await discover_sources(
             client,
 
-            list(dict.fromkeys(list(homepage.policy.authorized_source_roots) + hints + homepage.candidate_urls)),
+            list(dict.fromkeys(list(homepage.policy.authorized_source_roots) + hints + early_listings + homepage.candidate_urls)),
 
             homepage.policy,
 
@@ -304,6 +313,9 @@ class NewsEngine:
 
             max_sources=self.max_sources,
             prefer_wordpress=prefer_wordpress,
+            html_listing_urls=set(early_listings),
+            early_listing_urls=set(early_listings),
+            preferred_root_urls=set(hints),
         )
 
         result.errors = list(
@@ -526,12 +538,7 @@ class NewsEngine:
                 boundary = checked_at - timedelta(hours=hours, days=2)
                 ordinary = [u for u in ordinary if (part := archive_partition(u)) is None or part[2] > boundary]
 
-            try:
-                catalog_listings = catalog_sources(homepage.policy, listing=True)
-            except (ValueError, OSError) as exc:
-                catalog_listings = []
-                result.errors.append(f'Publisher catalog listing hints: {exc}')
-
+            early_attempted = set(early_listings).intersection(result.executed_urls)
             listing_urls = list(dict.fromkeys(
                 (
                     catalog_listings
@@ -545,7 +552,7 @@ class NewsEngine:
 
             listing_urls = [
                 url for url in listing_urls
-                if homepage.policy.permits(url)
+                if homepage.policy.permits(url) and url not in early_attempted
             ]
 
             if listing_urls:
