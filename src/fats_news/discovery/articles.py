@@ -259,7 +259,7 @@ async def resolve_publication_conflicts(client, policy, profile, articles, *, ch
     return resolved, errors
 
 
-async def extract_article_cohort(client, policy, cohort, budget, *, articles=(), checked_at=None, hours=24, max_slots=None):
+async def extract_article_cohort(client, policy, cohort, budget, *, articles=(), checked_at=None, hours=24, max_slots=None, learned_profile=None):
     """Select once across live listings. No historical article cache.
 
     Round-robin source queues, deduplicated before spending request slots.
@@ -269,7 +269,7 @@ async def extract_article_cohort(client, policy, cohort, budget, *, articles=(),
     """
     from collections import deque
     from fats_news.discovery.article_candidates import normalize_candidate
-    baseline = SiteProfile(site_url=policy.root_url)
+    baseline = learned_profile or SiteProfile(site_url=policy.root_url)
     if budget.remaining <= 0:
         return {}, []
     slots = min(budget.remaining, max_slots) if max_slots is not None else budget.remaining

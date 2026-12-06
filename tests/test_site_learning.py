@@ -348,3 +348,60 @@ async def test_aawsat_alias_overlap_eliminates_article_fetches_and_redundant_hom
     assert len(confirmed_map(normalized,24,NOW))==23
     profile=choose_profile(root,normalized,24,NOW,ScanMetrics(),None,None)
     assert [p.url for p in profile.primary_sources]==[feed_url]
+
+
+@pytest.mark.asyncio
+async def test_deep_budget_optimizer_preserves_reference_and_baseline(monkeypatch):
+    from fats_news.brain import site_learning as sl
+    from fats_news.brain.models import SiteProfile,SourcePlan
+    from fats_news.core.models import Article,SourceKind,DiscoveryReport,ScanMetrics
+    from fats_news.discovery.sources import SourceDiscovery
+    from types import SimpleNamespace
+    from datetime import timedelta
+    recent=Article(ROOT+"news/1",published_at=NOW-timedelta(minutes=20))
+    other=Article(ROOT+"news/2",published_at=NOW-timedelta(minutes=30))
+    old=Article(ROOT+"news/old",published_at=NOW-timedelta(hours=30))
+    reference=SourceDiscovery(articles=[recent,old],truncated=True)
+    baseline=SourceDiscovery(articles=[recent,other,old])
+    profile=SiteProfile(ROOT,learned_window_hours=24,sources=(
+        SourcePlan(ROOT,SourceKind.HTML_LISTING,"html_listing"),))
+    calls=[]
+    async def replay(profile,hours,now,**kw):
+        cap=kw["article_budget"]
+        calls.append(cap)
+        # A zero budget matches the reference but misses a newly observed
+        # article from the original live replay, and must be rejected.
+        candidate=reference if cap==0 else baseline
+        report=DiscoveryReport(ROOT,now,hours,articles=candidate.articles,
+            metrics=ScanMetrics(http_requests=cap+2))
+        return SimpleNamespace(report=report),candidate,None,True
+    monkeypatch.setattr(sl,"replay",replay)
+    cap,optimized,trials,stop=await sl.optimize_article_budget(profile,reference,baseline,24,NOW,target=ROOT)
+    assert not stop and cap==8 and optimized
+    assert calls==[0,8]
+    assert not trials[0]["accepted"] and trials[0]["baseline_preserved"]==.5
+    assert trials[1]["accepted"]
+
+
+@pytest.mark.asyncio
+async def test_zero_article_budget_still_parses_current_listing_and_feed():
+    from fats_news.brain.site_learning import replay
+    from fats_news.brain.models import SiteProfile,SourcePlan
+    from fats_news.core.models import SourceKind
+    calls=[]
+    def handler(req):
+        calls.append(str(req.url))
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if str(req.url)==FEED:
+            return httpx.Response(200,text=feed())
+        if str(req.url)==ROOT:
+            return httpx.Response(200,text='<html><body><a href="/news/recent">Recent story</a><a href="/news/unknown">Unknown story</a></body></html>')
+        raise AssertionError("Zero article budget must not fetch: "+str(req.url))
+    profile=SiteProfile(ROOT,learned_window_hours=24,sources=(
+        SourcePlan(FEED,SourceKind.RSS,"rss"),
+        SourcePlan(ROOT,SourceKind.HTML_LISTING,"html_listing")))
+    result,discovery,_,_=await replay(profile,24,NOW,transport=httpx.MockTransport(handler),article_budget=0)
+    assert len(calls)==3
+    assert len(result.report.confirmed)==2
+    assert any(o.kind==SourceKind.HTML_LISTING for o in discovery.observations)

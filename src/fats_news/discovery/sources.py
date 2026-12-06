@@ -1583,7 +1583,8 @@ async def discover_sources(
                 document.articles=merge_articles(document.articles+[
                     replace(existing[article_identity(u)],url=u,metadata=dict(existing[article_identity(u)].metadata))
                     for u in sorted(urls)])
-        verified, extraction_errors = await extract_article_cohort(client, policy, html_cohort, article_request_budget, articles=result.articles, checked_at=checked_at, hours=hours)
+        verified, extraction_errors = await extract_article_cohort(client, policy, html_cohort, article_request_budget, articles=result.articles, checked_at=checked_at, hours=hours,
+            learned_profile=html_profile if reuse_known_dates else None)
         result.errors.extend(extraction_errors)
         for observation, document in html_cohort:
             combined = merge_articles(document.articles + verified.get(observation.url, []))

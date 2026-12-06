@@ -58,6 +58,9 @@ REPLAY_LIMITS = dict(max_requests=80, max_total_bytes=32*1024*1024,
                      max_elapsed_seconds=45, max_source_documents=40)
 TRAIN_LIMITS = dict(max_requests=240, max_total_bytes=100*1024*1024,
                     max_elapsed_seconds=180, max_source_documents=120)
+DEEP_TRAIN_LIMITS = dict(max_requests=480,max_total_bytes=160*1024*1024,
+                         max_elapsed_seconds=300,max_source_documents=160)
+ARTICLE_BUDGETS=(0,8,20)
 
 
 def learning_path():
@@ -390,7 +393,7 @@ def trace(discovery):
 
 
 @isolated_publication_scan
-async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prior_sources=()):
+async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prior_sources=(),deep=False):
     """Dedicated profiler: evaluate cheap structured sources before costly HTML.
 
     All phases share one hard budget. No template guessing, fabricated IDs,
@@ -399,8 +402,11 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
     metrics = ScanMetrics()
     started = time.monotonic()
     target = target_origin(target)
-    budget = limits or TRAIN_LIMITS
+    budget = limits or (DEEP_TRAIN_LIMITS if deep else TRAIN_LIMITS)
     async with SiteLearningClient(metrics=metrics,transport=transport,retries=0,pacing=pacing,**budget) as client:
+        if deep:
+            from fats_news.discovery.articles import ArticleRequestBudget
+            client.article_request_budget=ArticleRequestBudget(160)
         home = await discover_homepage(client,target)
         policy = home.policy
         root = policy.root_url
@@ -425,7 +431,7 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
             route = ROUTES.get(host)
             reviewed = [route.root+s for s in route.sources if not s.endswith(".xml")] if route and route.root==root else []
             roots = list(dict.fromkeys(reviewed+listings+home.listing_urls[:3]+[root]))
-            roots = [u for u in roots if policy.permits(u) and stable_root(u)][:6]
+            roots = [u for u in roots if policy.permits(u) and stable_root(u)][:12 if deep else 6]
             # Explicit feed and news-sitemap advertisements are valuable
             # even when a large generic inventory appears first.
             remembered=[u for u in prior_sources if stable_root(u) and policy.in_scope(u) and policy.permits(u)]
@@ -437,10 +443,10 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
             first=SourceDiscovery()
             if candidates and not client.resource_limited:
                 first=await discover_sources(client,candidates,policy,hours=hours,now=now,
-                    max_sources=min(24,budget["max_source_documents"]),follow_indexes=True,
-                    prefer_wordpress=True,reserve_recovery=True,preferred_root_urls=set(preferred))
+                    max_sources=min(36 if deep else 24,budget["max_source_documents"]),follow_indexes=True,
+                    prefer_wordpress=True,reserve_recovery=not deep,preferred_root_urls=set(preferred))
             second=SourceDiscovery()
-            if structured_boundary(first,hours,now) and not first.pagination_incomplete:
+            if not deep and structured_boundary(first,hours,now) and not first.pagination_incomplete:
                 # Deliberately incomplete reference. The operator must opt
                 # into provisional activation; do not certify omitted HTML.
                 warnings.append("Structured sources span requested horizon; costly listing comparison deferred")
@@ -459,9 +465,11 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
 
 
 @isolated_publication_scan
-async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,pacing=None):
+async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,pacing=None,article_budget=None):
     """Only compiled sources plus explicit pagination. Never cold-discover."""
     now = clock(now)
+    if article_budget is not None and (type(article_budget)!=int or not 0<=article_budget<=40):
+        raise ValueError("Invalid learned article budget")
     if not 1<=hours<=720 or not profile.learned_window_hours or hours>profile.learned_window_hours:
         raise ValueError("Requested hours exceed this learned plan")
     if not static_primary(profile):
@@ -487,6 +495,9 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
     else:
         bind_publication(root,zone,calendar)
         async with SiteLearningClient(metrics=metrics,transport=transport,retries=0,pacing=pacing,**budget) as client:
+            if article_budget is not None:
+                from fats_news.discovery.articles import ArticleRequestBudget
+                client.article_request_budget=ArticleRequestBudget(min(article_budget,int(os.getenv("FAST_NEWS_MAX_ARTICLE_REQUESTS","40"))))
             policy = await discover_robots(client,root,exact_origin=True)
             await authorize_external_sources(client,policy,approved)
             if policy.root_url!=root or blocked(client,policy):
@@ -557,8 +568,38 @@ def assessment(reference,candidate,hours,now):
             "audit_reasons":list(audit.reasons)}
 
 
+async def optimize_article_budget(profile,reference,baseline,hours,now,*,target,transport=None,limits=None,pacing=None):
+    """Independent cost experiments; never trade away observed article/date evidence.
+
+    Run only on activated HTML plans. Compare with both the deeper reference
+    and the original successful live replay, not an in-memory fake replay.
+    """
+    trials=[]
+    if not any(s.kind==SourceKind.HTML_LISTING for s in planned_sources(profile)):
+        return None,None,trials,False
+    baseline_dates=confirmed_map(baseline,hours,now)
+    for cap in ARTICLE_BUDGETS:
+        result,candidate,reason,horizon=await replay(profile,hours,now,requested=target,
+            transport=transport,limits=limits,pacing=pacing,article_budget=cap)
+        measured=assessment(reference,candidate,hours,now)
+        current=confirmed_map(candidate,hours,now)
+        preserved=sum(current.get(u)==stamp for u,stamp in baseline_dates.items())/len(baseline_dates) if baseline_dates else 0
+        accepted=(reason is None and horizon and measured["observed_recall"] is not None
+                  and measured["observed_recall"]>=.99 and measured["date_conflicts"]==0
+                  and preserved>=.99 and not any(a.metadata.get("publication_conflict") for a in result.report.articles))
+        trials.append({"article_budget":cap,"accepted":accepted,"status":reason or "replay_evaluated",
+                       "confirmed":len(current),"reference_recall":measured["observed_recall"],
+                       "baseline_preserved":preserved,"http_requests":result.report.metrics.http_requests,
+                       "duration_ms":round(result.report.metrics.duration_ms,2)})
+        if reason in ("learned_access_restricted","learned_source_policy_changed","learned_configuration_changed","learned_resource_limit"):
+            return None,None,trials,True
+        if accepted:
+            return cap,(result,measured),trials,False
+    return None,None,trials,False
+
+
 async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provisional=False,
-                     transport=None,train_limits=None,replay_limits=None):
+                     transport=None,train_limits=None,replay_limits=None,deep=False):
     target=target_origin(target)
     now=clock(now)
     windows=tuple(sorted(set(windows)))
@@ -572,9 +613,10 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
     remembered=tuple(dict.fromkeys(x["url"] for x in (prior or {}).get("source_memory",[])
                   if x.get("success") and x.get("kind") in {k.value for k in STRUCTURED}
                   and isinstance(x.get("url"),str)))[:16]
-    reference,metrics,root,zone,calendar,restricted=await explore(target,max(windows),now,limits=train_limits,transport=transport,pacing=pacing,prior_sources=remembered)
+    reference,metrics,root,zone,calendar,restricted=await explore(target,max(windows),now,limits=train_limits,transport=transport,pacing=pacing,prior_sources=remembered,deep=deep)
     reference=normalize_discovery(reference,now=now,hours=max(windows))
     evidence={"origin":target,"canonical_origin":root,"checked_at":now.isoformat(),
+              "learning_mode":"deep" if deep else "standard",
               "reference_metrics":asdict(metrics),"reference_incomplete":bool(reference.truncated or reference.errors),
               "restricted":restricted,"windows":[],"source_observations":len(reference.observations),
               "remembered_source_count":len(remembered),
@@ -665,6 +707,27 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
                     saved["coverage"]="unverified"
                     best_partial=(rank,candidate_profile,saved)
             if good and (proof["audit_passed"] or accept_provisional):
+                if deep:
+                    cap,optimized,trials,halt=await optimize_article_budget(candidate_profile,reference,candidate,hours,now,
+                        target=target,transport=transport,limits=replay_limits,pacing=pacing)
+                    proof["optimization_trials"]=trials
+                    if halt:
+                        stop=True
+                        proof["status"]="optimization_stopped"
+                        break
+                    if optimized is not None:
+                        faster,measured=optimized
+                        # Even an accepted smaller cap is not an improvement
+                        # if request cost did not actually fall. A strict audit
+                        # must also survive optimization without downgrade.
+                        if (faster.report.metrics.http_requests<result.report.metrics.http_requests
+                                and (measured["audit_passed"] or accept_provisional)):
+                            proof.update(measured)
+                            proof["article_budget"]=cap
+                            proof["baseline_replay_metrics"]=proof["replay_metrics"]
+                            proof["replay_metrics"]=asdict(faster.report.metrics)
+                            proof["replay_warnings"]=faster.report.errors[:20]
+                            proof["validation_reasons"]=list(faster.validation.reasons)
                 proof["activated"]=True
                 proof["status"]="observed_reference_validated" if proof["audit_passed"] else "provisional_activated"
                 active.append((hours,candidate_profile,dict(proof)))
@@ -741,7 +804,7 @@ async def refresh_site(target,windows=(1,24,72),*,path=None,now=None,transport=N
             row["status"]="dynamic_archive_requires_adapter"
             continue
         key=(profile.site_url,profile.publication_timezone,profile.publication_calendar,
-             profile.authorized_source_roots,replay_key(profile))
+             profile.authorized_source_roots,replay_key(profile),proof.get("article_budget"))
         cached=None if partial_mode else snapshots.get(key)
         if cached is not None:
             wide,discovery=cached
@@ -754,7 +817,7 @@ async def refresh_site(target,windows=(1,24,72),*,path=None,now=None,transport=N
                     reused_from_hours=wide,http_requests=0,trained_window=profile.learned_window_hours)
                 continue
         result,discovery,reason,horizon=await replay(profile,hours,now,requested=target,
-                                                    limits=limits,transport=transport,pacing=pacing)
+                                                    limits=limits,transport=transport,pacing=pacing,article_budget=proof.get("article_budget"))
         if partial_mode:
             mark_partial(result)
         row.update(status=result.report.status,healthy=not partial_mode and reason is None and horizon,
@@ -789,6 +852,7 @@ def main(argv=None):
     p.add_argument("--windows",default="1,24,72")
     p.add_argument("--confirm-authorized",action="store_true")
     p.add_argument("--accept-provisional",action="store_true",help="Activate a matching bounded replay even if reference coverage is incomplete")
+    p.add_argument("--deep",action="store_true",help="Use a deeper reference and independently benchmark smaller runtime article budgets")
     modes=p.add_mutually_exclusive_group()
     modes.add_argument("--show",action="store_true",help="Read latest learning evidence without network access")
     modes.add_argument("--refresh",action="store_true",help="Check existing learned plans without broad discovery")
@@ -805,7 +869,7 @@ def main(argv=None):
             evidence=asyncio.run(refresh_site(args.site,windows))
             print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
             return 0 if all(w["healthy"] for w in evidence["windows"]) else 2
-        evidence=asyncio.run(train_site(args.site,windows,accept_provisional=args.accept_provisional))
+        evidence=asyncio.run(train_site(args.site,windows,accept_provisional=args.accept_provisional,deep=args.deep))
         print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
         return 0 if any(w["activated"] or w.get("partial_saved") for w in evidence["windows"]) else 2
     except (ValueError,OSError,sqlite3.Error) as exc:

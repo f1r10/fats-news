@@ -383,7 +383,7 @@ def main():
     if learned:
         profile,proof=learned
         try:
-            result,_,_,_=asyncio.run(replay(profile,args.hours,None,requested=args.url,limits=limits))
+            result,_,_,_=asyncio.run(replay(profile,args.hours,None,requested=args.url,limits=limits,article_budget=proof.get("article_budget")))
         except (ValueError,OSError,RuntimeError) as exc:
             parser.error(str(exc))
         if partial_mode:
