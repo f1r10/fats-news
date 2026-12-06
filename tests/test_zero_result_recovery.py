@@ -206,3 +206,38 @@ async def test_index_batch_stops_on_rate_limit_and_never_promotes_seen_dates(tmp
     assert calls == roots[:2] and pauses == [15]
     assert out['remaining'] == 1 and out['index_discovered_sum'] == 5
     assert out['confirmed_publication_count'] == 0 and out['publisher_requests'] == 0
+
+
+@pytest.mark.asyncio
+async def test_exact_xinhua_mapping_preserves_unknown_and_verifies_article():
+    import httpx
+    from fats_news.parsers.custom_json import XINHUA_LIST
+    from fats_news.parsers.registry import ParserRegistry, UnsupportedDocument
+    from fats_news.core.client import HTTPClient
+    from fats_news.discovery.homepage import AccessPolicy
+    from fats_news.discovery.sources import discover_sources
+    root = 'https://english.news.cn/'
+    article = root+'20261206/story.html'
+    payload = {'datasource': [
+        {'publishUrl': article, 'publishTime': '2026-12-06 15:00:00', 'title': 'A real article'},
+        {'publishUrl': 'https://news.cn/story.html', 'publishTime': '2026-12-06 15:00:00', 'title': 'Other edition'},
+    ]}
+    doc = ParserRegistry().parse(json.dumps(payload).encode(), XINHUA_LIST, allow_custom_json=True)
+    assert len(doc.articles) == 1 and doc.articles[0].published_at is None
+    with pytest.raises(UnsupportedDocument):
+        ParserRegistry().parse(json.dumps(payload).encode(), root+'other.json', allow_custom_json=True)
+
+    def handler(req):
+        if str(req.url) == XINHUA_LIST:
+            return httpx.Response(200, json=payload)
+        assert str(req.url) == article
+        return httpx.Response(200, text='<html><head><meta property="og:type" content="article">'
+            '<meta property="article:published_time" content="2026-12-06T15:00:00Z">'
+            '</head><h1>A real article</h1></html>')
+
+    now = datetime(2026, 12, 6, 16, tzinfo=timezone.utc)
+    async with HTTPClient(transport=httpx.MockTransport(handler)) as client:
+        result = await discover_sources(client, [XINHUA_LIST], AccessPolicy(root, allowed=True), now=now)
+    assert len(result.articles) == 1
+    assert result.articles[0].published_at == datetime(2026, 12, 6, 15, tzinfo=timezone.utc)
+    assert any('snapshot coverage is provisional' in msg for msg in result.errors)

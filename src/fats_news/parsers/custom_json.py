@@ -155,3 +155,34 @@ def infer_article_list(data, base_url):
     if len(matches) != 1:
         raise UnsupportedDocument('No unambiguous custom article collection')
     return matches[0]
+
+
+# Exact endpoint and field names from the supplied publisher profile.
+# Unlike schema inference, a known mapping may preserve undated articles.
+XINHUA_LIST = 'https://english.news.cn/list/ds_a950c54446a0421f9b94c0b053efdf33.json'
+
+
+def parse_known_article_list(data, base_url):
+    from fats_news.parsers.registry import ParsedDocument, UnsupportedDocument, clean_text
+    if base_url != XINHUA_LIST:
+        return None
+    rows = data.get('datasource') if isinstance(data, dict) else None
+    if not isinstance(rows, list) or len(rows) > MAX_ROWS:
+        raise UnsupportedDocument('Invalid Xinhua collection schema')
+    articles = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise UnsupportedDocument('Invalid Xinhua collection row')
+        url = _link(row.get('publishUrl'), base_url)
+        title = clean_text(row.get('title'))
+        raw = row.get('publishTime')
+        if not url or not title or not isinstance(raw, str) or not raw.strip() or len(raw) > 160:
+            continue
+        dt, _ = _timestamp(raw, url)
+        articles.append(Article(url=url, title=title[:1000], published_at=dt,
+            source=base_url, discovery_method='known_xinhua_list',
+            metadata={'publication_field': 'publishTime', 'publication_raw': raw}))
+    if rows and not articles:
+        raise UnsupportedDocument('No valid Xinhua article entries')
+    return ParsedDocument(kind=SourceKind.JSON_API, parser_id='known_xinhua_list',
+                          articles=articles, structure_signature='known_xinhua_list:v1')

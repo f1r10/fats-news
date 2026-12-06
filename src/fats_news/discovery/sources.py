@@ -350,6 +350,8 @@ async def fetch_source(
         pagination_incomplete = False
         if document.parser_id == 'inferred_json_list':
             warnings.append(f"{url}: inferred JSON snapshot coverage is provisional")
+        if document.parser_id == 'known_xinhua_list':
+            warnings.append(f"{url}: configured publisher JSON snapshot coverage is provisional")
 
         # Structured feeds may contain links to syndication partners or
         # advertisements. Only publisher-owned article URLs are results.
@@ -360,7 +362,7 @@ async def fetch_source(
         if rejected != len(document.articles):
             warnings.append(f"{url}: {rejected - len(document.articles)} out-of-scope articles rejected")
 
-        if document.parser_id == "rss1":
+        if document.parser_id in ("rss1", "known_xinhua_list"):
             from fats_news.discovery.articles import extract_articles, ArticleRequestBudget
             from fats_news.parsers.merge import merge_articles
             pending = [a.url for a in document.articles if a.published_at is None]
@@ -369,11 +371,12 @@ async def fetch_source(
                 if client.article_request_budget is None:
                     client.article_request_budget = ArticleRequestBudget(budget)
                 extracted = await extract_articles(client, policy, html_profile or SiteProfile(site_url=policy.root_url),
-                    pending, max_candidates=budget, request_budget=client.article_request_budget)
+                    pending, max_candidates=min(budget, 12) if document.parser_id == "known_xinhua_list" else budget,
+                    request_budget=client.article_request_budget, checked_at=checked_at, hours=hours)
                 document.articles = merge_articles(document.articles + extracted.articles)
                 warnings.extend(extracted.errors)
                 if any(a.published_at is None for a in document.articles):
-                    warnings.append(f"{url}: RSS 1.0 publication dates remain unverified")
+                    warnings.append(f"{url}: {document.parser_id} publication dates remain unverified")
 
         if document.parser_id == "wordpress_posts":
 

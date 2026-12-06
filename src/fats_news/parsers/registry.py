@@ -233,6 +233,7 @@ def parse_sitemap(
                         qname(NEWS_NS, "language"),
                     ),
                     "publication_field": "news:publication_date",
+                    "publication_raw": published[:160] if published else None,
                 },
             )
         )
@@ -304,6 +305,7 @@ def parse_rss(root, base_url: str) -> ParsedDocument:
                 discovery_method="rss",
                 metadata={
                     "publication_field": "pubDate",
+                    "publication_raw": (child_text(item, "pubDate") or "")[:160] or None,
                 },
             )
         )
@@ -401,6 +403,7 @@ def parse_atom(root, base_url: str, namespace=ATOM_NS) -> ParsedDocument:
                 discovery_method="atom",
                 metadata={
                     "publication_field": published_field,
+                    "publication_raw": (child_text(entry, qname(namespace, published_field)) or "")[:160] or None,
                 },
             )
         )
@@ -473,6 +476,7 @@ def parse_json_feed(
                 discovery_method="json_feed",
                 metadata={
                     "publication_field": "date_published",
+                    "publication_raw": item["date_published"][:160] if isinstance(item.get("date_published"), str) else None,
                 },
             )
         )
@@ -638,8 +642,9 @@ class ParserRegistry:
                 return parse_jsonapi_articles(data, base_url)
             if not allow_custom_json or (isinstance(data, dict) and 'version' in data):
                 return parse_json_feed(body, base_url)
-            from fats_news.parsers.custom_json import infer_article_list
-            return infer_article_list(data, base_url)
+            from fats_news.parsers.custom_json import infer_article_list, parse_known_article_list
+            known = parse_known_article_list(data, base_url)
+            return known if known is not None else infer_article_list(data, base_url)
 
         parser = etree.XMLParser(
             resolve_entities=False,
