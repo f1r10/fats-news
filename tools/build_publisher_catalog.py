@@ -18,7 +18,7 @@ from zipfile import ZipFile
 
 from fats_news.discovery.canonical import canonical_root, canonical_redirect_allowed
 from fats_news.discovery.publisher_catalog import (
-    MAX_CATALOG_BYTES, MAX_HINTS, MAX_SITES, public_url, catalog_key,
+    MAX_CATALOG_BYTES, MAX_HINTS, MAX_LISTING_HINTS, MAX_SITES, public_url, catalog_key,
 )
 
 # Pinned public source snapshots, verified via GitHub blob identifiers.
@@ -108,7 +108,7 @@ class CatalogBuilder:
         self.skipped = 0
         self.input_notes = []
 
-    def add(self, url, endpoints=(), provenance='operator'):
+    def add(self, url, endpoints=(), provenance='operator', *, listings=()):
         try:
             origin = canonical_root(public_url(url))
             key = catalog_key(origin)
@@ -124,7 +124,9 @@ class CatalogBuilder:
         entry = self.entries.setdefault(origin, {'sources': [], 'provenance': []})
         if provenance not in entry['provenance']:
             entry['provenance'].append(provenance)
-        for value in endpoints:
+        candidates = [(value, 'sources', MAX_HINTS) for value in endpoints]
+        candidates.extend((value, 'listing_sources', MAX_LISTING_HINTS) for value in listings)
+        for value, field, limit in candidates:
             try:
                 endpoint = public_url(value, endpoint=True)
                 endpoint_root = canonical_root(endpoint)
@@ -137,8 +139,9 @@ class CatalogBuilder:
                 selected = self.entries.setdefault(endpoint_root, {'sources': [], 'provenance': []})
                 if provenance not in selected['provenance']:
                     selected['provenance'].append(provenance)
-                if endpoint not in selected['sources'] and len(selected['sources']) < MAX_HINTS:
-                    selected['sources'].append(endpoint)
+                values = selected.setdefault(field, [])
+                if endpoint not in values and len(values) < limit:
+                    values.append(endpoint)
             except (ValueError, UnicodeError):
                 self.skipped += 1
 
@@ -213,7 +216,16 @@ class CatalogBuilder:
                     new = strategies.get('new', []) if isinstance(strategies, dict) else []
                     sources = [s.get('url') for s in new if isinstance(s, dict) and s.get('type') in
                                ('feed', 'news_sitemap', 'json_list', 'sitemap_poll')]
-                    self.add(profile.get('base_url'), sources, 'local-news-gatherer-profile')
+                    listings = []
+                    for strategy in new:
+                        if not isinstance(strategy, dict) or strategy.get('type') != 'listing_poll':
+                            continue
+                        urls = strategy.get('urls', [])
+                        if isinstance(urls, list):
+                            listings.extend(url for url in urls if isinstance(url, str)
+                                            and urlsplit(url).path not in ('', '/'))
+                    self.add(profile.get('base_url'), sources, 'local-news-gatherer-profile',
+                             listings=listings)
                 except (ValueError, KeyError, TypeError, UnicodeError):
                     self.skipped += 1
         self.input_notes.append({'source': 'local-news-gatherer-profile', 'profile_count': len(profiles),
@@ -228,7 +240,7 @@ class CatalogBuilder:
         for origin, entry in self.entries.items():
             key = catalog_key(origin)
             old = self.queue.get(key)
-            if old and entry['sources'] and not self.entries[old]['sources'] and canonical_redirect_allowed(old, origin):
+            if old and (entry['sources'] or entry.get('listing_sources')) and not (self.entries[old]['sources'] or self.entries[old].get('listing_sources')) and canonical_redirect_allowed(old, origin):
                 self.queue[key] = origin
         queue = list(self.queue.values())[:count]
         if len(queue) != count:
@@ -273,6 +285,7 @@ def main(argv=None):
         'exact_origins': len(payload['sites']),
         'publishers_with_source_hints': len({catalog_key(k) for k,v in payload['sites'].items() if v['sources']}),
         'source_hints': sum(len(v['sources']) for v in payload['sites'].values()),
+        'listing_hints': sum(len(v.get('listing_sources', [])) for v in payload['sites'].values()),
         'live_verified_publishers': 0, 'coverage': 'unverified', 'output': str(args.output)}, indent=2))
 
 

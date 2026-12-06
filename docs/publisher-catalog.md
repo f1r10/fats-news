@@ -28,3 +28,7 @@ uv run python tools/validate_publishers.py --confirm-authorized --learn --worker
 ```
 
 After reviewing the initial results and permissions, omit `--limit` to process the remaining candidates. Repeating the command resumes unattempted publishers for the same hour interval; denied/failed sites are not automatically retried. Use a different `--journal` for a deliberately new validation round. `--learn` permits normal engine learning; omit it for no-learn mode. The journal stores only aggregate status, counts and performance, not article URLs or content. Per-site default budgets: 100 HTTP requests, 32 MiB decoded data, 60 source documents, 60 seconds, maximum 3 concurrent publishers by default. `--summary-only --require-all` exits 2 unless every queued publisher has returned at least one confirmed URL; even a passing gate does not prove complete coverage or exact recall. No real 1000-publisher validation was performed in the development environment.
+
+## Imported listing fallbacks
+
+News Gatherer `listing_poll.urls` are imported as separate, bounded `listing_sources` hints (up to four non-root URLs per exact origin). When structured discovery produces no confirmed recent news, these URLs are tried with the existing HTML listing parser and shared article-request budget. They do not execute external parser code, override publication timestamps or bypass robots. Listing snapshots cannot prove completeness. Old catalogs without this optional field remain compatible. The source archive is processed locally and is not committed to the repository.

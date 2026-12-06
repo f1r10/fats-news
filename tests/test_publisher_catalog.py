@@ -124,3 +124,70 @@ async def test_catalog_json_learned_by_direct_engine(tmp_path,monkeypatch):
     assert len(warm.report.confirmed)==3
     assert calls.count(API)==1
     assert not any('/news/story-' in u for u in calls)
+
+
+def test_archive_listing_hints_are_bounded_and_policy_checked(tmp_path):
+    path = tmp_path / 'archive.zip'
+    with ZipFile(path, 'w') as archive:
+        archive.writestr('profiles/site.json', json.dumps({
+            'base_url': ROOT,
+            'strategies': {'new': [{'type': 'listing_poll', 'urls': [ROOT + 'old']}]},
+        }))
+        archive.writestr('profiles/overrides/site.json', json.dumps({
+            'strategies': {'new': [{'type': 'listing_poll', 'urls': [
+                ROOT, 'https://foreign.example.net/latest', ROOT + 'private/news',
+                ROOT + 'latest', ROOT + 'latest', ROOT + 'world', ROOT + 'local',
+                ROOT + 'sports',
+            ]}]},
+        }))
+    builder = CatalogBuilder()
+    builder.news_gatherer(path)
+    payload = builder.build(1)
+    assert payload['sites'][ROOT]['sources'] == []
+    assert payload['sites'][ROOT]['listing_sources'] == [
+        ROOT + 'private/news', ROOT + 'latest', ROOT + 'world', ROOT + 'local',
+    ]
+    catalog = tmp_path / 'catalog.json'
+    atomic_json(catalog, payload)
+    from urllib.robotparser import RobotFileParser
+    robots = RobotFileParser()
+    robots.parse(['User-agent: *', 'Disallow: /private/'])
+    policy = AccessPolicy(ROOT, robots, True)
+    assert catalog_sources(policy, path=catalog) == []
+    assert catalog_sources(policy, path=catalog, listing=True) == [
+        ROOT + 'latest', ROOT + 'world', ROOT + 'local',
+    ]
+    policy.allowed = False
+    assert catalog_sources(policy, path=catalog, listing=True) == []
+
+
+@pytest.mark.asyncio
+async def test_catalog_listing_recovers_opaque_publisher(tmp_path, monkeypatch):
+    catalog = tmp_path / 'catalog.json'
+    listing = ROOT + 'custom-latest'
+    article = ROOT + 'news/story-one'
+    atomic_json(catalog, {'schema_version': 1, 'sites': {
+        ROOT: {'sources': [], 'listing_sources': [listing]},
+    }})
+    monkeypatch.setenv('FAST_NEWS_PUBLISHER_CATALOG', str(catalog))
+    calls = []
+
+    def handler(req):
+        calls.append(str(req.url))
+        if req.url.path == '/robots.txt':
+            return httpx.Response(200, text='User-agent: *\nAllow: /\n')
+        if req.url.path == '/':
+            return httpx.Response(200, text='<html><body>News</body></html>')
+        if str(req.url) == listing:
+            return httpx.Response(200, text='<html><body><article><h2>'
+                '<a href="/news/story-one">A confirmed news story</a></h2>'
+                '<time datetime="2026-12-05T18:00:00Z">18:00</time>'
+                '</article></body></html>', headers={'content-type': 'text/html'})
+        return httpx.Response(404)
+
+    engine = NewsEngine(brain=BrainStore(tmp_path / 'brain.sqlite3'),
+                        transport=httpx.MockTransport(handler))
+    result = await engine.scan(ROOT, hours=24, now=NOW)
+    assert listing in calls
+    assert article in {a.url for a in result.report.confirmed}
+    assert result.report.coverage_status == 'unverified'

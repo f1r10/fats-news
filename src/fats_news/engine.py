@@ -526,9 +526,16 @@ class NewsEngine:
                 boundary = checked_at - timedelta(hours=hours, days=2)
                 ordinary = [u for u in ordinary if (part := archive_partition(u)) is None or part[2] > boundary]
 
+            try:
+                catalog_listings = catalog_sources(homepage.policy, listing=True)
+            except (ValueError, OSError) as exc:
+                catalog_listings = []
+                result.errors.append(f'Publisher catalog listing hints: {exc}')
+
             listing_urls = list(dict.fromkeys(
                 (
-                    homepage.listing_urls[:1]
+                    catalog_listings
+                    + homepage.listing_urls[:1]
                     + [homepage.policy.root_url]
                     + ordinary[:(
                         1 if homepage.listing_urls else 2
