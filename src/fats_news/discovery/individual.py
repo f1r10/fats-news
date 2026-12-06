@@ -4,9 +4,8 @@ Patterns are observed article paths, never URL-generation templates.
 Local-clock hypotheses are reported separately from confirmed publication times.
 """
 from collections import Counter, deque
-from dataclasses import dataclass, asdict, replace
+from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, timezone
-from itertools import islice
 import asyncio
 import re
 import time
@@ -15,11 +14,12 @@ from zoneinfo import ZoneInfo
 
 from fats_news.core.client import HTTPClient, ScanResourceLimit
 from fats_news.core.models import Article, ScanMetrics, SourceKind
+from fats_news.core.publication_context import isolated_publication_scan, bind_publication
 from fats_news.discovery.homepage import discover_robots, USER_AGENT
 from fats_news.discovery.article_candidates import normalize_candidate
 from fats_news.discovery.alternative_sources import scan_approved_feeds
 from fats_news.discovery.structured_lists import JsonListSource
-from fats_news.parsers.article import parse_article_html, meta_values, clean_text
+from fats_news.parsers.article import parse_article_html, clean_text
 from fats_news.parsers.html_dom import html_document
 from fats_news.parsers.html_publication import local_timestamp, parse_listing_html
 from fats_news.parsers.dates import parse_publication_date, classify_articles
@@ -117,7 +117,7 @@ def header_clocks(body, url, host, title):
     if len(h) != 1:
         return []
     values = set()
-    for node in islice(h[0].iterfollowing(), 60):
+    for node in h[0].xpath('following::*[position() <= 60]'):
         if not isinstance(node.tag, str):
             continue
         if node.tag in ("h1","h2","h3","h4") or (node.tag == "p" and len(node.text_content()) > 180):
@@ -244,11 +244,14 @@ def evaluate(articles, clocks, zones, now, hours):
     return list(rows.values()), result
 
 
+@isolated_publication_scan
 async def scan_individual(host, hours=24, *, now=None, transport=None, limit=24,
                           sleep=asyncio.sleep):
     if host not in ROUTES or not 1 <= hours <= 720 or not 1 <= limit <= 40:
         raise ValueError("Invalid individual recovery request")
     route = ROUTES[host]
+    # Explicitly ignore existing operator/Brain timezone assumptions here.
+    bind_publication(route.root, None, None)
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     started = time.monotonic()
     metrics = ScanMetrics()

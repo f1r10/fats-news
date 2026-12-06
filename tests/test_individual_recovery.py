@@ -100,3 +100,20 @@ async def test_sky_feeds_only_never_fetch_publisher():
     result=await scan_special(SKY,now=NOW,transport=httpx.MockTransport(handler))
     assert result['counts']['CONFIRMED']==1
     assert result['metrics']['http_requests']==8
+
+
+@pytest.mark.asyncio
+async def test_existing_timezone_does_not_create_self_corroboration(monkeypatch):
+    monkeypatch.setenv('FAST_NEWS_SITE_TIMEZONES',json.dumps({'www.masrawy.com':'Africa/Cairo'}))
+    root=ROUTES['masrawy.com'].root
+    path='news/news_regions/details/2026/12/6/123/story'
+    def handler(req):
+        if req.url.path=='/robots.txt':
+            return httpx.Response(200,text='User-agent: *\\nAllow: /'.replace('\\n','\n'))
+        if req.url.path in ('/Today','/channel/news'):
+            return httpx.Response(200,text=f'<a href="/{path}">Headline</a>')
+        return httpx.Response(200,text='<html><head><meta property="og:type" content="article"><meta property="article:published_time" content="2026-12-06T16:22:00"></head><h1>Headline</h1></html>')
+    result=await scan_individual('masrawy.com',now=NOW,transport=httpx.MockTransport(handler))
+    assert result['counts']=={'UNKNOWN_DATE':1}
+    assert result['timezone_hypotheses']['Africa/Cairo']['same_article_matches']==0
+    assert result['timezone_hypotheses']['Africa/Cairo']['hypothetical_recent_count']==1
