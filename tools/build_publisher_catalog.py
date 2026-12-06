@@ -214,6 +214,9 @@ class CatalogBuilder:
                         if isinstance(override, dict) and isinstance(override.get('strategies'), dict) and 'new' in override['strategies']:
                             strategies = override['strategies']
                     new = strategies.get('new', []) if isinstance(strategies, dict) else []
+                    if not isinstance(new, list):
+                        self.skipped += 1
+                        continue
                     sources = [s.get('url') for s in new if isinstance(s, dict) and s.get('type') in
                                ('feed', 'news_sitemap', 'json_list', 'sitemap_poll')]
                     listings = []
@@ -222,8 +225,12 @@ class CatalogBuilder:
                             continue
                         urls = strategy.get('urls', [])
                         if isinstance(urls, list):
-                            listings.extend(url for url in urls if isinstance(url, str)
-                                            and urlsplit(url).path not in ('', '/'))
+                            for url in urls:
+                                try:
+                                    listings.append(public_url(url, endpoint=True))
+                                except (ValueError, UnicodeError):
+                                    # One malformed listing must not discard the whole profile.
+                                    self.skipped += 1
                     self.add(profile.get('base_url'), sources, 'local-news-gatherer-profile',
                              listings=listings)
                 except (ValueError, KeyError, TypeError, UnicodeError):
@@ -260,7 +267,10 @@ def main(argv=None):
     parser.add_argument('--rss-directory', type=Path)
     parser.add_argument('--domains-csv', type=Path)
     parser.add_argument('--archive', type=Path, help='Local News Gatherer source ZIP (optional)')
-    parser.add_argument('--count', type=int, default=1000)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--count', type=int, default=1000)
+    selection.add_argument('--all', action='store_true', help='Use every distinct candidate in the supplied datasets (up to 10000)')
+    parser.add_argument('--no-priority', action='store_true', help='Do not add the built-in priority publishers')
     parser.add_argument('--output', type=Path, default=Path('data/publisher-catalog.json'))
     args = parser.parse_args(argv)
     try:
@@ -269,15 +279,16 @@ def main(argv=None):
             args.rss_directory = args.rss_directory or directory
             args.domains_csv = args.domains_csv or domains
         builder = CatalogBuilder()
-        for root in PRIORITY:
-            builder.add(root, provenance='priority-publisher')
+        if not args.no_priority:
+            for root in PRIORITY:
+                builder.add(root, provenance='priority-publisher')
         if args.archive:
             builder.news_gatherer(args.archive)
         if args.rss_directory:
             builder.rss_directory(args.rss_directory)
         if args.domains_csv:
             builder.domains_csv(args.domains_csv)
-        payload = builder.build(args.count)
+        payload = builder.build(min(len(builder.queue), MAX_SITES) if args.all else args.count)
         atomic_json(args.output, payload)
     except (ValueError, OSError, TypeError) as exc:
         parser.error(str(exc))

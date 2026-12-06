@@ -32,3 +32,11 @@ After reviewing the initial results and permissions, omit `--limit` to process t
 ## Imported listing fallbacks
 
 News Gatherer `listing_poll.urls` are imported as separate, bounded `listing_sources` hints (up to four non-root URLs per exact origin). When structured discovery produces no confirmed recent news, these URLs are tried with the existing HTML listing parser and shared article-request budget. They do not execute external parser code, override publication timestamps or bypass robots. Listing snapshots cannot prove completeness. Old catalogs without this optional field remain compatible. The source archive is processed locally and is not committed to the repository.
+
+To import only the supplied archive without downloading more directories or requiring exactly 1000 candidates:
+
+```bash
+uv run python tools/build_publisher_catalog.py --archive ~/news-gatherer-source.zip --all --no-priority
+```
+
+This produces a local candidate catalog. Review the queue and publisher access policies before running validation.

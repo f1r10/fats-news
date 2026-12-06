@@ -135,7 +135,7 @@ def test_archive_listing_hints_are_bounded_and_policy_checked(tmp_path):
         }))
         archive.writestr('profiles/overrides/site.json', json.dumps({
             'strategies': {'new': [{'type': 'listing_poll', 'urls': [
-                ROOT, 'https://foreign.example.net/latest', ROOT + 'private/news',
+                ROOT, 'https://[malformed', 'https://foreign.example.net/latest', ROOT + 'private/news',
                 ROOT + 'latest', ROOT + 'latest', ROOT + 'world', ROOT + 'local',
                 ROOT + 'sports',
             ]}]},
@@ -182,6 +182,8 @@ async def test_catalog_listing_recovers_opaque_publisher(tmp_path, monkeypatch):
             return httpx.Response(200, text='<html><body><article><h2>'
                 '<a href="/news/story-one">A confirmed news story</a></h2>'
                 '<time datetime="2026-12-05T18:00:00Z">18:00</time>'
+                '</article><article><h2><a href="/news/story-two">Another confirmed news story</a></h2>'
+                '<time datetime="2026-12-05T19:00:00Z">19:00</time>'
                 '</article></body></html>', headers={'content-type': 'text/html'})
         return httpx.Response(404)
 
@@ -189,5 +191,20 @@ async def test_catalog_listing_recovers_opaque_publisher(tmp_path, monkeypatch):
                         transport=httpx.MockTransport(handler))
     result = await engine.scan(ROOT, hours=24, now=NOW)
     assert listing in calls
-    assert article in {a.url for a in result.report.confirmed}
+    assert {a.url for a in result.report.confirmed} == {article, ROOT + 'news/story-two'}
     assert result.report.coverage_status == 'unverified'
+
+
+def test_archive_only_all_candidates(tmp_path):
+    from tools.build_publisher_catalog import main
+    archive = tmp_path / 'archive.zip'
+    with ZipFile(archive, 'w') as z:
+        z.writestr('profiles/site.json', json.dumps({'base_url': ROOT,
+            'strategies': {'new': [{'type': 'feed', 'url': ROOT + 'rss.xml'}]}}))
+        z.writestr('profiles/invalid.json', json.dumps({'base_url': 'https://bad.example.net/',
+            'strategies': {'new': 123}}))
+    destination = tmp_path / 'catalog.json'
+    main(['--archive', str(archive), '--all', '--no-priority', '--output', str(destination)])
+    payload = json.loads(destination.read_text())
+    assert payload['queue'] == [ROOT]
+    assert payload['sites'][ROOT]['sources'] == [ROOT + 'rss.xml']
