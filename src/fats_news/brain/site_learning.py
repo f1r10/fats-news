@@ -671,9 +671,11 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
         if not proof["activated"] and best_partial is not None and not stop:
             _,partial_profile,partial_proof=best_partial
             partial.append((hours,partial_profile,partial_proof))
-            proof["partial_saved"]=True
+            # Top-level metrics must describe the selected partial plan,
+            # while attempts keep all alternative evidence.
+            proof.update(partial_proof)
+            proof["attempts"]=attempts
             proof["partial_plan_sources"]=partial_proof["primary_sources"]
-            proof["status"]="partial_saved"
         elif not proof["activated"] and proof.get("status")=="replay_evaluated":
             proof["status"]="observed_recall_below_threshold" if (proof.get("observed_recall") or 0)<.99 else "activation_requirements_not_met"
     persist_study(path,target,now,evidence,active,partial if not stop else ())
