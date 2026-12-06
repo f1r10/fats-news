@@ -472,3 +472,79 @@ def test_metadata_cache_honors_no_store_and_current_robots(tmp_path):
     robots.parse(["User-agent: *","Disallow: /news/"])
     assert cache.get_many([url],AccessPolicy(root_url=ROOT,allowed=True,robots=robots))==[]
     assert MetadataCache(path,ROOT,"Asia/Baku",None,NOW).get_many([url],allowed)==[]
+
+
+@pytest.mark.asyncio
+async def test_failed_retraining_keeps_partial_and_reports_inventory(tmp_path,monkeypatch):
+    from fats_news.brain import site_learning as sl
+    from fats_news.brain.models import SiteProfile,SourcePlan,PlanRole
+    from fats_news.core.models import SourceKind,ScanMetrics
+    from fats_news.discovery.sources import SourceDiscovery
+    from datetime import timedelta
+    db=tmp_path/"study.sqlite3"
+    profile=SiteProfile(ROOT,learned_window_hours=72,sources=(
+        SourcePlan(FEED,SourceKind.RSS,"rss",role=PlanRole.PRIMARY),))
+    proof={"status":"partial_saved","activated":False,"primary_sources":[FEED]}
+    sl.persist_study(db,ROOT,NOW,{"source_memory":[{"url":FEED,"kind":"rss","success":True}]},[],[(72,profile,proof)])
+    async def fail(*args,**kwargs):
+        return SourceDiscovery(errors=["robots.txt: ConnectTimeout"],truncated=True),ScanMetrics(),ROOT,None,None,True
+    monkeypatch.setattr(sl,"explore",fail)
+    report=await sl.train_site(ROOT,(1,24,72),path=db,now=NOW+timedelta(minutes=1),accept_provisional=True)
+    assert report["restricted"] and report["reference_warnings"]==["robots.txt: ConnectTimeout"]
+    assert report["source_memory_preserved"]
+    assert sl.lookup_partial_plan(ROOT,72,db)[0].site_url==ROOT
+    assert sl.stored_plan_inventory(db)[0]["mode"]=="partial"
+
+
+@pytest.mark.asyncio
+async def test_warm_cache_occupies_original_ranked_slots(tmp_path,monkeypatch):
+    from fats_news.brain.site_learning import replay
+    from fats_news.brain.models import SiteProfile,SourcePlan
+    from fats_news.core.models import SourceKind
+    from datetime import timedelta
+    monkeypatch.setenv("FAST_NEWS_MAX_ARTICLE_REQUESTS","2")
+    cache=tmp_path/"metadata.sqlite3"
+    calls=[]
+    def handler(req):
+        url=str(req.url)
+        calls.append(url)
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if url==FEED:
+            return httpx.Response(200,text=feed())
+        if url==ROOT:
+            return httpx.Response(200,text="<html><body>"+"".join(f'<h2><a href="/news/item-{i}">Unique news article {i}</a></h2>' for i in range(8))+"</body></html>")
+        return httpx.Response(200,text='<html><head><meta property="og:type" content="article"><meta property="article:published_time" content="2026-12-06T16:45:00Z"></head><body><h1>Unique story</h1></body></html>')
+    profile=SiteProfile(ROOT,learned_window_hours=24,sources=(
+        SourcePlan(FEED,SourceKind.RSS,"rss"),SourcePlan(ROOT,SourceKind.HTML_LISTING,"html_listing")))
+    transport=httpx.MockTransport(handler)
+    cold,_,_,_=await replay(profile,24,NOW,transport=transport,cache_path=cache)
+    assert len(calls)==5
+    calls.clear()
+    warm,_,_,_=await replay(profile,24,NOW+timedelta(minutes=1),transport=transport,cache_path=cache)
+    assert len(calls)==3
+    assert {a.url for a in cold.report.confirmed}=={a.url for a in warm.report.confirmed}
+    assert warm.report.diagnostic_counts["metadata_cache_hits"]==2
+
+
+@pytest.mark.asyncio
+async def test_batch_isolates_publishers_and_deduplicates(tmp_path,monkeypatch):
+    from fats_news.brain import site_learning as sl
+    import asyncio
+    active=peak=0
+    async def fake(target,windows,**kwargs):
+        nonlocal active,peak
+        active+=1
+        peak=max(peak,active)
+        try:
+            await asyncio.sleep(.01)
+            if "bad" in target:
+                raise ValueError("test failure")
+            return {"origin":target,"windows":[{"hours":h,"activated":True} for h in windows]}
+        finally:
+            active-=1
+    monkeypatch.setattr(sl,"train_site",fake)
+    result=await sl.batch_sites([ROOT,ROOT,"https://bad.example/","https://other.example/"],(24,),
+        path=tmp_path/"batch.sqlite3",workers=2)
+    assert result["publishers"]==3 and result["errors"]==1
+    assert result["healthy_or_activated"]==2 and peak==2

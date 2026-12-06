@@ -288,7 +288,14 @@ async def extract_article_cohort(client, policy, cohort, budget, *, articles=(),
         slots -= min(len(conflicts), 10, max(0, slots // 4))
     if slots <= 0:
         return {}, []
-    dated = {normalize_candidate(a.url, policy.root_url) for _, d in cohort for a in d.articles if a.published_at is not None}
+    # Cached rows occupy the original ranked verification slots. Without
+    # this, every cache hit refills the budget with lower-ranked candidates
+    # and a warm scan still performs the full cold request count.
+    live_dated={normalize_candidate(a.url,policy.root_url) for _,d in cohort for a in d.articles
+                if a.published_at is not None and not a.metadata.get("metadata_cache")}
+    cached={normalize_candidate(a.url,policy.root_url) for _,d in cohort for a in d.articles
+            if a.published_at is not None and a.metadata.get("metadata_cache")} - live_dated
+    dated=live_dated
     membership = {}
     queues = []
     for observation, doc in sorted(cohort, key=lambda x: x[0].url):
@@ -311,6 +318,12 @@ async def extract_article_cohort(client, policy, cohort, budget, *, articles=(),
             if q:
                 remaining.append(q)
         queues = remaining
+    if cached:
+        covered={u for u in selected if u in cached}
+        # Charge cached slots too, including for later cohorts within this
+        # scan, so cache reuse cannot increase the verified candidate budget.
+        await budget.reserve([u for u in selected if u in covered],len(covered))
+        selected=[u for u in selected if u not in covered]
     if not selected:
         return {}, []
     extracted = await extract_articles(client, policy, baseline, selected,

@@ -194,23 +194,29 @@ def lookup_partial_plan(target,hours,path=None):
     return profile,proof
 
 
-def persist_study(path,origin,now,evidence,plans,partial=()):
+def persist_study(path,origin,now,evidence,plans,partial=(),*,revoke_partial_windows=()):
     """Replace only successfully revalidated window plans, atomically.
 
     A failed study never erases a previous working plan. The latest study
     remains inspectable independently of the active plan.
     """
     with closing(connect(path)) as db, db:
+        # A slower concurrent study must not overwrite newer evidence.
+        previous=db.execute("SELECT checked_at FROM studies WHERE origin=?",(origin,)).fetchone()
+        if previous and previous[0]>now.isoformat():
+            return
         db.execute("INSERT OR REPLACE INTO studies VALUES (?,?,?)",
                    (origin,now.isoformat(),json.dumps(evidence,allow_nan=False)))
         for hours,profile,proof in plans:
             db.execute("INSERT OR REPLACE INTO learned_plans VALUES (?,?,?,?,?)",
                        (origin,hours,now.isoformat(),encode_profile(profile),json.dumps(proof,allow_nan=False)))
-        # Latest partial evidence is explicitly opt-in. Do not let a new
-        # failed/denied study silently revive an old incomplete route.
-        db.execute("DELETE FROM partial_plans WHERE origin=?",(origin,))
+        # Keep the last usable partial strategy on transient failure.
+        # Live replay still checks current robots, access and configuration.
+        # Only a successful upgrade or explicit strict retraining revokes it.
+        for hours in set(revoke_partial_windows)|{h for h,_,_ in plans}:
+            db.execute("DELETE FROM partial_plans WHERE origin=? AND hours=?",(origin,hours))
         for hours,profile,proof in partial:
-            db.execute("INSERT INTO partial_plans VALUES (?,?,?,?,?)",
+            db.execute("INSERT OR REPLACE INTO partial_plans VALUES (?,?,?,?,?)",
                        (origin,hours,now.isoformat(),encode_profile(profile),json.dumps(proof,allow_nan=False)))
 
 
@@ -636,6 +642,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
               "learning_mode":"deep" if deep else "standard",
               "reference_metrics":asdict(metrics),"reference_incomplete":bool(reference.truncated or reference.errors),
               "restricted":restricted,"windows":[],"source_observations":len(reference.observations),
+              "reference_warnings":reference.errors[:20],
               "remembered_source_count":len(remembered),
               "source_memory":[{"url":o.url,"kind":o.kind.value,"success":o.success,
                                 "dated":o.dated_articles,"recent":o.recent_articles,
@@ -764,7 +771,14 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
             proof["partial_plan_sources"]=partial_proof["primary_sources"]
         elif not proof["activated"] and proof.get("status")=="replay_evaluated":
             proof["status"]="observed_recall_below_threshold" if (proof.get("observed_recall") or 0)<.99 else "activation_requirements_not_met"
-    persist_study(path,target,now,evidence,active,partial if not stop else ())
+    # A failed/restricted study must not destroy usable prior plans or
+    # remembered source hints. Strict successful retraining explicitly
+    # revokes partial plans for its requested windows only.
+    if not evidence["source_memory"] and prior:
+        evidence["source_memory"]=prior.get("source_memory",[])[:120]
+        evidence["source_memory_preserved"]=True
+    persist_study(path,target,now,evidence,active,partial if not stop else (),
+        revoke_partial_windows=windows if not accept_provisional and not stop else ())
     return evidence
 
 
@@ -864,19 +878,84 @@ def unavailable_result(target,hours,study,now=None):
         reasons=["site_learning_required"])
 
 
+def stored_plan_inventory(path=None):
+    """Read-only operational inventory, distinct from latest study results."""
+    path=Path(path or learning_path()).resolve()
+    if not path.is_file():
+        return []
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=15)) as db:
+        tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        rows=[]
+        for table,mode in (("learned_plans","active"),("partial_plans","partial")):
+            if table not in tables:
+                continue
+            for origin,hours,checked,raw in db.execute(f"SELECT origin,hours,checked_at,evidence_json FROM {table}"):
+                proof=json.loads(raw)
+                rows.append({"origin":origin,"hours":hours,"trained_at":checked,"mode":mode,
+                    "status":proof.get("status"),"observed_recall":proof.get("observed_recall"),
+                    "http_requests":proof.get("replay_metrics",{}).get("http_requests"),
+                    "primary_sources":proof.get("primary_sources",[])})
+    return sorted(rows,key=lambda r:(r["origin"],r["hours"],r["mode"]))
+
+
+async def batch_sites(targets,windows,*,workers=3,refresh=False,path=None,deep=False,
+                      accept_provisional=False,cache_path=None,transport=None):
+    """Run independent publishers in parallel, serializing related host aliases."""
+    if not 1<=workers<=8:
+        raise ValueError("Choose 1–8 batch workers")
+    targets=list(dict.fromkeys(target_origin(u) for u in targets))
+    if not targets:
+        raise ValueError("No publisher origins supplied")
+    path=Path(path or learning_path())
+    with closing(connect(path)):
+        pass
+    sem=asyncio.Semaphore(workers)
+    locks={}
+    async def run(target):
+        host=urlsplit(target).hostname.removeprefix("www.")
+        lock=locks.setdefault(host,asyncio.Lock())
+        async with lock,sem:
+            try:
+                if refresh:
+                    result=await refresh_site(target,windows,path=path,cache_path=cache_path,transport=transport)
+                else:
+                    result=await train_site(target,windows,path=path,deep=deep,
+                        accept_provisional=accept_provisional,cache_path=cache_path,transport=transport)
+                return result
+            except (OSError,ValueError,RuntimeError,sqlite3.Error) as exc:
+                return {"origin":target,"error":type(exc).__name__+": "+str(exc),"windows":[]}
+    results=await asyncio.gather(*(run(target) for target in targets))
+    rows=[dict(w,origin=r["origin"]) for r in results for w in r["windows"]]
+    return {"mode":"batch_refresh" if refresh else "batch_learn","publishers":len(targets),
+        "workers":workers,"healthy_or_activated":sum(bool(w.get("healthy") or w.get("activated")) for w in rows),
+        "partial":sum(bool(w.get("partial") or w.get("partial_saved")) for w in rows),
+        "requested_windows":len(targets)*len(set(windows)),
+        "errors":sum("error" in r for r in results),"results":results}
+
+
 def main(argv=None):
     p=argparse.ArgumentParser(prog="fast-news site-learn",description=__doc__)
-    p.add_argument("site")
+    p.add_argument("site",nargs="?")
+    p.add_argument("--domains-file",type=Path,help="One publisher origin per line; # comments allowed")
+    p.add_argument("--workers",type=int,default=3)
     p.add_argument("--windows",default="1,24,72")
     p.add_argument("--confirm-authorized",action="store_true")
     p.add_argument("--accept-provisional",action="store_true",help="Activate a matching bounded replay even if reference coverage is incomplete")
     p.add_argument("--deep",action="store_true",help="Use a deeper reference and independently benchmark smaller runtime article budgets")
     modes=p.add_mutually_exclusive_group()
     modes.add_argument("--show",action="store_true",help="Read latest learning evidence without network access")
+    modes.add_argument("--inventory",action="store_true",help="List stored active and partial plans without network access")
     modes.add_argument("--refresh",action="store_true",help="Check existing learned plans without broad discovery")
     args=p.parse_args(argv)
     try:
+        if args.inventory:
+            print(json.dumps(stored_plan_inventory(),indent=2,ensure_ascii=False))
+            return 0
+        if bool(args.site)==bool(args.domains_file):
+            p.error("Supply one site or --domains-file")
         if args.show:
+            if not args.site:
+                p.error("--show requires one site")
             _,study=lookup_plan(args.site,1)
             print(json.dumps(study or {"status":"not_learned"},indent=2,ensure_ascii=False))
             return 0
@@ -884,6 +963,13 @@ def main(argv=None):
             p.error("Confirm authorized publisher access before learning")
         windows=tuple(int(x) for x in args.windows.split(","))
         cache_path=None if os.getenv("FAST_NEWS_DISABLE_METADATA_CACHE")=="1" else metadata_path(learning_path())
+        if args.domains_file:
+            targets=[line.strip() for line in args.domains_file.read_text(encoding="utf-8-sig").splitlines()
+                     if line.strip() and not line.lstrip().startswith("#")]
+            evidence=asyncio.run(batch_sites(targets,windows,workers=args.workers,refresh=args.refresh,
+                deep=args.deep,accept_provisional=args.accept_provisional,cache_path=cache_path))
+            print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
+            return 0 if evidence["healthy_or_activated"]==evidence["requested_windows"] else 2
         if args.refresh:
             evidence=asyncio.run(refresh_site(args.site,windows,cache_path=cache_path))
             print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
