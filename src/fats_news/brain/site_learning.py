@@ -531,14 +531,43 @@ def window_conflicts(discovery,hours,now):
     return [a for a in result_articles(discovery,hours,now) if relevant_conflict(a,hours,now)]
 
 
-async def corroborate(discovery,client,policy,profile,hours,now):
+def conflict_diagnostics(discovery,hours,now):
+    """Aggregate evidence signatures only; no historical article URLs."""
+    from collections import Counter
+    observed={o.url for o in discovery.observations}
+    observed.update(o.final_url for o in discovery.observations if o.final_url)
+    fields=Counter()
+    sources=Counter()
+    offsets=Counter()
+    for article in window_conflicts(discovery,hours,now):
+        entries=[e for e in article.metadata.get("publication_evidence",()) if isinstance(e,dict)]
+        labels=set()
+        origins=set()
+        for e in entries:
+            field=e.get("field")
+            labels.add(field[:100] if isinstance(field,str) and field else "unknown_field")
+            doc=e.get("source_document")
+            origins.add("article_page" if doc==article.url else doc if isinstance(doc,str) and doc in observed else "other_or_unknown")
+        fields.update(labels or {"unknown_field"})
+        sources.update(origins or {"other_or_unknown"})
+        dates=sorted({p for raw in article.metadata.get("publication_candidates",())
+                      if (p:=parse_publication_date(raw)) is not None})
+        if len(dates)>1:
+            offsets.update({int((dates[i]-dates[i-1]).total_seconds()) for i in range(1,len(dates))})
+    return {"fields":dict(fields.most_common(12)),"sources":dict(sources.most_common(12)),
+            "timestamp_difference_seconds":{str(k):v for k,v in offsets.most_common(12)}}
+
+
+async def corroborate(discovery,client,policy,profile,hours,now,*,deep=False):
     from fats_news.discovery.articles import resolve_publication_conflicts
     rows=merge_articles(discovery.articles)
     if not any(relevant_conflict(a,hours,now) for a in rows):
         return
     # Existing resolver requires an independently fetched article page
     # with a single explicit timestamp equal to one observed candidate.
-    resolved,errors=await resolve_publication_conflicts(client,policy,profile,rows,checked_at=now,hours=hours)
+    checks=48 if deep else 16
+    resolved,errors=await resolve_publication_conflicts(client,policy,profile,rows,checked_at=now,hours=hours,
+        extra_budget=checks,max_checks=checks)
     discovery.publication_resolved_articles=resolved
     discovery.errors.extend(errors)
 
@@ -622,7 +651,7 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
         result=normalize_discovery(result,now=now,hours=hours)
         if not blocked(client,policy) and not client.resource_limited:
             from fats_news.brain.models import SiteProfile
-            await corroborate(result,client,policy,SiteProfile(root),hours,now)
+            await corroborate(result,client,policy,SiteProfile(root),hours,now,deep=deep)
         restricted = blocked(client,policy) or (not policy.permits(root) and not result.observations)
         result.truncated |= client.resource_limited or restricted
         if client.metadata_cache is not None and not restricted and not client.resource_limited:
@@ -776,9 +805,12 @@ def assessment(reference,candidate,hours,now):
             "date_conflicts":conflicts,
             "reference_unresolved_conflicts":len(reference_conflicts),
             "replay_unresolved_conflicts":len(window_conflicts(candidate,hours,now)),
+            "reference_conflict_diagnostics":conflict_diagnostics(reference,hours,now),
+            "replay_conflict_diagnostics":conflict_diagnostics(candidate,hours,now),
             "observed_recall":len(shared)/len(before) if before else None,
-            "reference_usable":audit.usable,"audit_passed":audit.usable and audit.passed and not promoted and not window_conflicts(candidate,hours,now),
-            "audit_reasons":list(audit.reasons)}
+            "reference_usable":audit.usable and not reference_conflicts,
+            "audit_passed":audit.usable and audit.passed and not reference_conflicts and not promoted and not window_conflicts(candidate,hours,now),
+            "audit_reasons":list(audit.reasons)+(["reference_unresolved_publication_conflicts"] if reference_conflicts else [])}
 
 
 async def optimize_article_budget(profile,reference,baseline,hours,now,*,target,transport=None,limits=None,pacing=None):
@@ -913,19 +945,26 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
             # pagination prevents activation. Keep this in a distinct table,
             # only under explicit --accept-provisional. No fabricated dates.
             valid_reasons=set(attempt["validation_reasons"])
+            # A publication conflict is isolated to the affected article.
+            # Permit an explicitly partial plan if every returned confirmed
+            # timestamp agrees with the reference on overlapping evidence,
+            # and only known non-structural degradation remains. Never
+            # activate a conflicted plan or promote a reference conflict.
+            execution_issues=set(result.reasons)-{"explicit_learned_plan","coverage_unverified"}
             if (accept_provisional and result.report.confirmed and proof["date_conflicts"]==0
-                    and not any(relevant_conflict(a,hours,now) for a in result.report.articles)
                     and reason in (None,"learned_plan_needs_revalidation")
                     and valid_reasons <= {"source_budget_exhausted"}
+                    and execution_issues <= {"publication_conflict","source_budget_exhausted","pagination_incomplete"}
                     and not (result.validation.failed_sources or result.validation.missing_sources
                              or result.validation.changed_sources)):
-                rank=(proof["observed_recall"] or 0,proof["replay_count"],-attempt["http_requests"])
+                rank=(proof["observed_recall"] or 0,proof["replay_count"],-proof["replay_unresolved_conflicts"],-attempt["http_requests"])
                 if best_partial is None or rank>best_partial[0]:
                     saved=dict(proof)
                     saved["status"]="partial_saved"
                     saved["activated"]=False
                     saved["partial_saved"]=True
                     saved["coverage"]="unverified"
+                    saved["partial_conflict_quarantine"]=bool(proof["replay_unresolved_conflicts"])
                     best_partial=(rank,candidate_profile,saved)
             if good and (proof["audit_passed"] or accept_provisional):
                 if deep:
@@ -1168,7 +1207,8 @@ def compact_batch(evidence):
                 "reference_count","replay_count","observed_recall","date_conflicts",
                 "http_requests","duration_ms","metadata_cache_hits","live_horizon_support",
                 "stop_cause","validation_reasons","replay_warnings","warnings","primary_sources",
-                "execution_reasons","executed_roots","reference_unresolved_conflicts","replay_unresolved_conflicts"}
+                "execution_reasons","executed_roots","reference_unresolved_conflicts","replay_unresolved_conflicts",
+                "reference_conflict_diagnostics","replay_conflict_diagnostics","partial_conflict_quarantine"}
             }|({"http_requests":w["replay_metrics"]["http_requests"],
                 "duration_ms":round(w["replay_metrics"]["duration_ms"],2)} if "replay_metrics" in w else {})
             for w in r["windows"]]} for r in evidence["results"]]}

@@ -720,3 +720,82 @@ async def test_replay_corroborates_conflicting_explicit_dates():
     assert item.metadata["publication_conflict_resolved"]
     assert next(a for a in discovery.articles if a.url==article).metadata["publication_conflict"]
     assert len(result.report.confirmed)==2
+
+
+@pytest.mark.asyncio
+async def test_conflict_verification_budget_survives_exhausted_listing_slots():
+    from fats_news.brain.site_learning import replay
+    from fats_news.brain.models import SiteProfile,SourcePlan
+    from fats_news.core.models import SourceKind
+    second=ROOT+"second.xml"
+    article=ROOT+"news/recent"
+    calls=[]
+    def handler(req):
+        url=str(req.url)
+        calls.append(url)
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if url==FEED:
+            return httpx.Response(200,text=feed())
+        if url==second:
+            return httpx.Response(200,text=feed().replace("16:30:00","16:35:00"))
+        assert url==article
+        return httpx.Response(200,text='<html><head><meta property="og:type" content="article"><meta property="article:published_time" content="2026-12-06T16:30:00Z"></head><body><h1>Recent story</h1></body></html>')
+    profile=SiteProfile(ROOT,learned_window_hours=24,sources=(
+        SourcePlan(FEED,SourceKind.RSS,"rss"),SourcePlan(second,SourceKind.RSS,"rss")))
+    result,_,reason,horizon=await replay(profile,24,NOW,transport=httpx.MockTransport(handler),article_budget=0)
+    assert reason is None and horizon
+    assert calls.count(article)==1
+    assert result.report.diagnostic_counts["resolved_publication_conflicts"]==1
+
+
+@pytest.mark.asyncio
+async def test_unresolved_conflict_can_save_only_explicit_partial(tmp_path,monkeypatch):
+    from fats_news.brain import site_learning as sl
+    from fats_news.brain.models import SiteProfile,SourcePlan
+    from fats_news.core.models import Article,SourceKind,ScanMetrics
+    from fats_news.discovery.sources import SourceDiscovery,SourceObservation
+    from fats_news.parsers.merge import merge_articles
+    from datetime import timedelta
+    second=ROOT+"second.xml"
+    rows=[Article(ROOT+"news/recent",published_at=NOW-timedelta(minutes=30),
+        metadata={"source_document":FEED,"publication_field":"rss:pubDate"}),
+        Article(ROOT+"news/day",published_at=NOW-timedelta(hours=7)),
+        Article(ROOT+"news/older",published_at=NOW-timedelta(hours=53)),
+        Article(ROOT+"news/boundary",published_at=NOW-timedelta(hours=125))]
+    other=[Article(rows[0].url,published_at=NOW-timedelta(minutes=25),
+        metadata={"source_document":second,"publication_field":"rss:pubDate"})]+rows[1:]
+    ref=SourceDiscovery(articles=merge_articles(rows+other),source_articles={FEED:rows,second:other},
+        observations=[SourceObservation(url=u,success=True,kind=SourceKind.RSS,parser_id="rss",parser_version=1)
+                      for u in (FEED,second)],truncated=True)
+    async def explore(*args,**kwargs):
+        return ref,ScanMetrics(),ROOT,None,None,False
+    monkeypatch.setattr(sl,"explore",explore)
+    profile=SiteProfile(ROOT,learned_window_hours=24,sources=(
+        SourcePlan(FEED,SourceKind.RSS,"rss"),SourcePlan(second,SourceKind.RSS,"rss")))
+    monkeypatch.setattr(sl,"choose_profile",lambda *args:profile)
+    def handler(req):
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if str(req.url)==FEED:
+            return httpx.Response(200,text=feed())
+        if str(req.url)==second:
+            return httpx.Response(200,text=feed().replace("16:30:00","16:35:00"))
+        # Third date cannot resolve the observed conflict.
+        return httpx.Response(200,text='<html><head><meta property="og:type" content="article"><meta property="article:published_time" content="2026-12-06T16:40:00Z"></head><body><h1>Recent story</h1></body></html>')
+    transport=httpx.MockTransport(handler)
+    db=tmp_path/"study.sqlite3"
+    study=await sl.train_site(ROOT,(24,),path=db,now=NOW,accept_provisional=True,transport=transport)
+    w=study["windows"][0]
+    assert w["partial_saved"] and w["partial_conflict_quarantine"] and not w["activated"],w
+    assert w["reference_conflict_diagnostics"]["timestamp_difference_seconds"]=={"300":1}
+    assert sl.lookup_plan(ROOT,24,db)[0] is None
+    profile,_=sl.lookup_partial_plan(ROOT,24,db)
+    result,_,reason,_=await sl.replay(profile,24,NOW,transport=transport)
+    assert reason=="learned_plan_needs_revalidation"
+    assert len(result.report.confirmed)==1
+    assert next(a for a in result.report.articles if a.url==rows[0].url).date_status.value=="UNKNOWN_DATE"
+    sl.mark_partial(result)
+    assert result.report.status=="learned_partial_results" and result.report.incomplete
+    await sl.train_site(ROOT,(24,),path=db,now=NOW,accept_provisional=False,transport=transport)
+    assert sl.lookup_partial_plan(ROOT,24,db) is None

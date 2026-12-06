@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 
 from fats_news.brain.site_learning import (
-    PacingState, assessment, explore, learning_path, lookup_plan, replay, target_origin,
+    PacingState, assessment, explore, learning_path, lookup_plan, replay, target_origin, relevant_conflict,
 )
 
 
@@ -41,7 +41,8 @@ async def check_site(target,hours,*,path,now=None,transport=None,max_seconds=5.0
         "audit_passed":evidence["audit_passed"],
         "observed_recall_at_least_99_percent":(evidence["observed_recall"] or 0)>=.99,
         "no_date_conflicts":evidence["date_conflicts"]==0,
-        "no_live_publication_conflicts":not any(a.metadata.get("publication_conflict") for a in result.report.articles),
+        "no_live_publication_conflicts":not any(relevant_conflict(a,hours,now) for a in result.report.articles),
+        "no_reference_publication_conflicts":evidence["reference_unresolved_conflicts"]==0,
         "healthy_replay":reason is None and horizon,
         "latency_budget":result.report.metrics.duration_ms<=max_seconds*1000,
         "request_budget":result.report.metrics.http_requests<=max_requests}

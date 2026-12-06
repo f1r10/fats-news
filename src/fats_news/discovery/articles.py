@@ -203,7 +203,7 @@ async def extract_articles(
     return result
 
 
-async def resolve_publication_conflicts(client, policy, profile, articles, *, checked_at, hours):
+async def resolve_publication_conflicts(client, policy, profile, articles, *, checked_at, hours, extra_budget=0, max_checks=10):
     """Bounded same-URL corroboration; never pick a date merely by recency.
 
     A current article page with a single explicit structured publication
@@ -232,12 +232,22 @@ async def resolve_publication_conflicts(client, policy, profile, articles, *, ch
         client.article_request_budget = ArticleRequestBudget(int(os.getenv('FAST_NEWS_MAX_ARTICLE_REQUESTS', '40')))
     request_budget = client.article_request_budget
     checked = {a.url: request_budget.verified[a.url] for a in conflicts if a.url in request_budget.verified}
-    budget = min(10, request_budget.remaining)
-    pending = [a.url for a in conflicts if a.url not in checked and a.url not in request_budget.seen]
+    # SITE-LEARN may reserve a separate, bounded final verification budget.
+    # Do not retry any URL already attempted during listing extraction.
+    # Global HTTP/byte/time and policy limits remain on the same client.
+    if extra_budget:
+        verification_budget=ArticleRequestBudget(
+            min(max_checks,request_budget.remaining+extra_budget),
+            seen=set(request_budget.seen),verified=dict(request_budget.verified))
+    else:
+        verification_budget=request_budget
+    budget=min(max_checks,verification_budget.remaining)
+    pending = [a.url for a in conflicts if a.url not in checked and a.url not in verification_budget.seen]
     errors = []
     if budget > 0 and pending:
         extracted = await extract_articles(client, policy, profile, pending,
-                                           max_candidates=budget, request_budget=request_budget)
+                                           max_candidates=budget, request_budget=verification_budget,
+                                           selected_order=bool(extra_budget))
         checked.update({a.url: a for a in extracted.articles if a.url in extracted.attempted_urls
                         and a.metadata.get('source_document') == a.url})
         errors = extracted.errors
