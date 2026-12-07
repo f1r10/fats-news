@@ -191,6 +191,13 @@ def observed_window_support(discovery, checked_at, hours):
             return False
         if obs.kind==SourceKind.SITEMAP_INDEX:
             continue
+        # The ordinary engine may additionally inspect a navigation-only
+        # homepage after an empty structured result. A successful homepage
+        # with no candidate links/items adds no publication evidence.
+        from urllib.parse import urlsplit
+        if (obs.kind==SourceKind.HTML_LISTING and not obs.items_found
+                and not obs.articles_found and urlsplit(obs.url).path in ("","/")):
+            continue
         if obs.kind not in (SourceKind.RSS,SourceKind.ATOM,SourceKind.NEWS_SITEMAP,SourceKind.JSON_API):
             return False
         rows=discovery.source_articles.get(obs.url,())
