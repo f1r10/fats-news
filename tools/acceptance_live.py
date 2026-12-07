@@ -82,6 +82,9 @@ def compare(baseline, candidate):
 def summary(result):
     r=result.report;m=r.metrics
     return dict(status=r.status,mode=r.mode.value,incomplete=r.incomplete,coverage_status=r.coverage_status,
+                observation_outcome=getattr(r,"observation_outcome",None),
+                observation_reasons=getattr(r,"observation_reasons",None),
+                window_supported=getattr(r,"window_supported",None),
                 canonical=r.target_url,confirmed=len(r.confirmed),counts=r.counts,
                 requests=m.http_requests,decoded_bytes=m.downloaded_bytes,ms=m.duration_ms,
                 warnings=list(r.errors),diagnostic_counts=dict(r.diagnostic_counts),reasons=list(result.reasons),brain_saved=result.brain_saved,

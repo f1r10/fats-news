@@ -141,6 +141,9 @@ def print_report(result, limit=None):
     print("Status:", report.status)
     print("Incomplete:", report.incomplete)
     print("Coverage:", report.coverage_status)
+    print("Observation:", report.observation_outcome)
+    print("Window supported:", report.window_supported)
+    print("Observation reasons:", ", ".join(report.observation_reasons) or "none")
 
     print(
         "Checked at:",
@@ -460,6 +463,8 @@ def main():
     if args.json:
 
         payload = asdict(result)
+        payload["report"]["observation_outcome"]=result.report.observation_outcome
+        payload["report"]["observation_reasons"]=result.report.observation_reasons
         if browser is not None:
             payload["browser"] = browser
         if index is not None:

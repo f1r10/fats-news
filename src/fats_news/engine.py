@@ -1220,6 +1220,10 @@ class NewsEngine:
         elif not report.confirmed:
             report.status = "no_recent_observed"
 
+        from fats_news.brain.temporal import observed_window_support
+        report.window_supported = (not report.incomplete
+            and observed_window_support(discovery,checked_at,hours))
+
         if previous is not None:
 
             metrics.skipped_sources = len(

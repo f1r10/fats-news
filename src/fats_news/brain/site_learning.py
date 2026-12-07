@@ -795,6 +795,7 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
     report = DiscoveryReport(root,now,hours,mode=ScanMode.FAST,incomplete=True,
         status=reason or ("learned_results" if any(a.date_status.value=="CONFIRMED" for a in articles) else "learned_no_recent_observed"),
         articles=articles,metrics=metrics,errors=list(discovery.errors),
+        window_supported=bool(horizon and reason is None),
         discovered_sources=roots,executed_sources=discovery.executed_urls,
         source_trace=trace(discovery),diagnostic_counts={"article_aliases_collapsed":aliases_collapsed,
             "metadata_cache_hits":len(cache.hits) if cache else 0,"metadata_cache_errors":cache.errors if cache else 0,

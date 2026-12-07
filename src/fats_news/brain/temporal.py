@@ -172,3 +172,36 @@ def live_horizon_supports(
             return False
 
     return True
+
+
+def observed_window_support(discovery, checked_at, hours):
+    """Conservative date-envelope evidence for a bounded observed snapshot.
+
+    Unlike the activation gate, this can describe a quiet source. Require
+    fully dated successful publication leaves and an observed span at least
+    as long as the requested interval if there are no recent rows. A short
+    stale snapshot, an empty feed, or an undated archive cannot certify quiet.
+    """
+    from fats_news.core.models import SourceKind
+    if discovery.truncated or discovery.pagination_incomplete or discovery.errors:
+        return False
+    leaves=[]
+    for obs in discovery.observations:
+        if not obs.success:
+            return False
+        if obs.kind==SourceKind.SITEMAP_INDEX:
+            continue
+        if obs.kind not in (SourceKind.RSS,SourceKind.ATOM,SourceKind.NEWS_SITEMAP,SourceKind.JSON_API):
+            return False
+        rows=discovery.source_articles.get(obs.url,())
+        if not rows or any(a.published_at is None or a.published_at>checked_at
+                           or a.metadata.get("publication_conflict") for a in rows):
+            return False
+        dates=[a.published_at for a in rows]
+        cutoff=checked_at-timedelta(hours=hours)
+        if min(dates)>cutoff:
+            return False
+        if max(dates)<cutoff and (max(dates)-min(dates)).total_seconds()<hours*3600:
+            return False
+        leaves.append(obs)
+    return bool(leaves)

@@ -117,6 +117,12 @@ def connect(path):
     db = sqlite3.connect(path, timeout=30)
     db.execute('PRAGMA journal_mode=WAL')
     db.execute(SCHEMA)
+    # Additive migration; historical rows remain explicitly unclassified.
+    columns={row[1] for row in db.execute("PRAGMA table_info(validations)")}
+    if "observation_outcome" not in columns:
+        db.execute("ALTER TABLE validations ADD COLUMN observation_outcome TEXT")
+    if "observation_reasons" not in columns:
+        db.execute("ALTER TABLE validations ADD COLUMN observation_reasons TEXT")
     db.commit()
     return db
 
@@ -129,12 +135,15 @@ def reduce_report(url, hours, payload):
             sum(a.get('date_status') == 'UNKNOWN_DATE' for a in r['articles']),
             int(r['incomplete']), r['coverage_status'], float(m['duration_ms']),
             int(m['http_requests']), int(m['downloaded_bytes']),
-            int(payload.get('brain_saved', False)), len(r.get('errors', [])))
+            int(payload.get('brain_saved', False)), len(r.get('errors', [])),
+            r.get('observation_outcome') or ('news_found' if any(a.get('date_status')=='CONFIRMED' for a in r['articles']) else 'unknown_incomplete'),
+            json.dumps(r.get('observation_reasons',[r['status']])))
 
 
 def failure_row(url, hours, status, elapsed):
     return (catalog_key(url), hours, datetime.now(timezone.utc).isoformat(), status,
-            'UNKNOWN', 0, 0, 1, 'unverified', elapsed * 1000, 0, 0, 0, 1)
+            'UNKNOWN', 0, 0, 1, 'unverified', elapsed * 1000, 0, 0, 0, 1,
+            'unknown_incomplete',json.dumps([status]))
 
 
 def publication_values(article):
@@ -254,7 +263,9 @@ def scan_one(url, args):
 
 
 def record(db, row):
-    db.execute('INSERT OR REPLACE INTO validations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', row)
+    if len(row)==14:
+        row=(*row,None,None)
+    db.execute('INSERT OR REPLACE INTO validations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', row)
     db.commit()
 
 
@@ -264,7 +275,19 @@ def summary(db, queue, hours):
     counts = {}
     for row in rows:
         counts[row[1]] = counts.get(row[1], 0) + 1
-    return {'candidate_publishers': len(keys), 'attempted_publishers': len(rows),
+    from collections import Counter
+    outcomes=Counter()
+    unknown_reasons=Counter()
+    for publisher,confirmed,outcome,reasons,status in db.execute(
+            "SELECT publisher,confirmed,observation_outcome,observation_reasons,status FROM validations WHERE hours=?",(hours,)):
+        if publisher not in keys:
+            continue
+        outcome=outcome or ("news_found" if confirmed else "unknown_incomplete")
+        outcomes[outcome]+=1
+        if outcome=="unknown_incomplete":
+            unknown_reasons.update(json.loads(reasons) if reasons else [status,"historical_window_unverified"])
+    return {'observation_outcomes':dict(outcomes),'unknown_observation_reasons':dict(unknown_reasons),
+            'candidate_publishers': len(keys), 'attempted_publishers': len(rows),
             'publishers_with_confirmed_urls': sum(r[2] > 0 for r in rows),
             'publishers_without_confirmed_urls': sum(r[2] == 0 for r in rows),
             'publishers_remaining': len(keys) - len(rows),

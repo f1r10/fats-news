@@ -77,6 +77,34 @@ class DiscoveryReport:
     external_source_hints: list[str] = field(default_factory=list)
     source_trace: list[dict] = field(default_factory=list)
 
+    # Evidence for the observed sources only, never publisher-wide coverage.
+    window_supported: bool | None = None
+
+    @property
+    def observation_outcome(self) -> str:
+        if self.confirmed:
+            return "news_found"
+        if (self.window_supported is True and not self.incomplete
+                and self.status in ("complete", "no_recent_observed")
+                and not self.counts["UNKNOWN_DATE"] and not self.counts["FUTURE_DATE"]):
+            return "no_recent_observed"
+        return "unknown_incomplete"
+
+    @property
+    def observation_reasons(self) -> list[str]:
+        reasons = []
+        if self.status not in ("complete", "learned_results", "feed_results", "no_recent_observed"):
+            reasons.append(self.status)
+        if self.window_supported is not True:
+            reasons.append("window_support_unverified")
+        if self.incomplete:
+            reasons.append("incomplete_check")
+        if self.counts["UNKNOWN_DATE"]:
+            reasons.append("unknown_dates")
+        if self.counts["FUTURE_DATE"]:
+            reasons.append("future_dates")
+        return list(dict.fromkeys(reasons))
+
     @property
     def confirmed(self) -> list[Article]:
         return [
