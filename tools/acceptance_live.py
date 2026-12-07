@@ -71,7 +71,8 @@ def compare(baseline, candidate):
     return {'reference':len(baseline),'matched':len(matched),'missing':len(baseline.keys()-matched),
             'extra':len(candidate.keys()-baseline.keys()),'date_conflicts':len(overlap-matched),
             'recall':len(matched)/len(baseline) if baseline else None,
-            'missing_urls':sorted(baseline.keys()-matched),
+            'missing_urls':sorted(baseline.keys()-candidate.keys()),
+            'missing_exact_urls':sorted(baseline.keys()-matched),
             'extra_urls':sorted(candidate.keys()-baseline.keys()),
             'date_conflict_details':[{'url':k,'reference':baseline[k].isoformat(),
                                       'candidate':candidate[k].isoformat()}
