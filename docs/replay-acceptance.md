@@ -40,3 +40,7 @@ roots, no rolling expansion. It uses existing shared resource limits. It is OFF 
 default: controlled latency improvement does not prove publisher-wide coverage, and
 inventory drift may make a window incomplete. Deferred sources are unchecked, not
 evidence of old articles. Do not infer quiet periods from unknown/incomplete results.
+
+## Operator smoke evidence (2026-12-07)
+
+The three-publisher deep learning run saved zero active and two partial plans (both BBC). BBC's 36-source soft limit was reached after checking advertised roots; its observed news indexes had no dated leaves in source memory. Three consecutive 24-hour scans returned the same 30 URL/timestamp pairs and each sent 44 requests, ~13 MB decoded; no cache hits. The first reference contained 37 and 66 confirmed URLs for 24/72 hours, with observed replay recall 78.38% and 59.09%. These are incomplete references, not true publisher recall. The deep-only bounded news-index-child reserve addresses the scheduling shape without changing hard limits. Synthetic tests check the cap and fairness; fresh live outcomes remain unmeasured. Masrawy replay hit HTTP 429 and stopped subsequent windows; do not retry while restricted. Gazeta's RSS yielded three rejected out-of-scope items and zero accepted recent articles; raw responses are unavailable, so the rejection cause is not conclusively established. No origin-policy weakening.

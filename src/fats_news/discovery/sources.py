@@ -1089,6 +1089,11 @@ async def discover_sources(
     recovery_ceiling = client.source_documents + max(1, int(
         (client.max_source_documents - client.source_documents) * .65))
     live_extension = 0
+    # Deep learning must inspect actual leaves, not spend its entire soft
+    # quota on robots-advertised indexes and unrelated inventory roots.
+    # This reserve never expands the client's hard resource budget.
+    deep_news_probes = {}
+    deep_probe_url = None
     live_reserve = int(os.getenv("FAST_NEWS_LIVE_SIBLING_RESERVE", "12"))
     if not 0 <= live_reserve <= 24:
         raise ValueError("Invalid live sibling reserve")
@@ -1097,7 +1102,36 @@ async def discover_sources(
             result.errors.append("Shared scan resource budget exhausted")
             break
         if len(result.executed_urls) >= max_sources:
-            if (adaptive and follow_indexes and max_sources < hard_limit
+            deep_probe_url = None
+            if (verify_structured_unknown and prefer_wordpress and follow_indexes
+                    and max_sources >= 12 and sum(deep_news_probes.values()) < 4
+                    and not client.access_denial_seen and not client.server_failure_seen
+                    and not client.access_blocked(policy.root_url)
+                    and not client.rate_limited(policy.root_url)
+                    and not any(depths.get(u, 0) for u in queue)
+                    and client.source_documents < client.max_source_documents
+                    and client.metrics.http_requests < client.max_requests):
+                # Only real children of successfully fetched, explicitly
+                # news-named indexes qualify. This is a probe, not proof
+                # that a name, lastmod or partition is a publication date.
+                def news_index(url):
+                    tokens = set(re.split(r"[^a-z0-9]+", urlsplit(url).path.lower()))
+                    return bool(tokens & {"news","newssitemap","newsmap","googlenews","latest","recent"}
+                                and not tokens & {"archive","archives","video","videos","audio","tags","topics","category","categories"})
+                parents = {o.url for o in result.observations
+                           if o.success and o.kind == SourceKind.SITEMAP_INDEX and news_index(o.url)}
+                pending = set(queue)
+                eligible = [(edge.parent_url,edge.child_url) for edge in result.edges
+                            if edge.relation == "sitemap_child" and edge.parent_url in parents
+                            and edge.child_url in pending and policy.in_scope(edge.child_url)
+                            and policy.source_permits(edge.child_url) and news_index(edge.child_url)]
+                if eligible:
+                    parent,deep_probe_url = min(eligible,key=lambda pair:(
+                        deep_news_probes.get(pair[0],0),-priorities[pair[1]],pair[1]))
+                    deep_news_probes[parent] = deep_news_probes.get(parent,0)+1
+            if deep_probe_url is not None:
+                max_sources += 1
+            elif (adaptive and follow_indexes and max_sources < hard_limit
                 and any(url in coverage_candidates for url in queue)
                 and not client.rate_limited(policy.root_url)
                 and not client.access_blocked(policy.root_url)):
@@ -1347,6 +1381,8 @@ async def discover_sources(
                     break
 
         def scheduling_priority(url):
+            if url == deep_probe_url:
+                return (5, priorities[url])
             # Advertised roots and pagination first. A large dated archive
             # family must not starve independent feeds/indexes. Keep the
             # original ordering for broad reference scans.
@@ -1715,6 +1751,8 @@ async def discover_sources(
     result.truncated |= bool(queue or deferred_archives or deferred_temporal or deferred_unhealthy or deferred_costly or deferred_sampled or client.resource_limited or client.rate_limited(policy.root_url)
                             or client.access_blocked(policy.root_url))
 
+    if deep_news_probes:
+        result.errors.append(f"Deep learning inspected {sum(deep_news_probes.values())} additional advertised news-index children within shared limits; coverage remains provisional")
     if deferred_sampled:
         result.errors.append(f"Deferred {len(deferred_sampled)} sampled undated sitemap siblings; coverage is provisional")
     if deferred_temporal:
