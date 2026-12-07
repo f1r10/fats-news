@@ -256,7 +256,8 @@ def offline_row(case, day, hours, phase, result):
     actual=publication_map(result)
     comparison=compare(truth,actual)
     return {"site":case["name"],"origin":case["origin"],"checked_at":day["now"],
-            "hours":hours,"phase":phase,"limits":case["limits"],"cache_mode":"disabled",
+            "hours":hours,"phase":phase,"limits":case["limits"],
+            "cache_mode":"conditional" if phase=="learned_cached" and "source_snapshot_hits" in result.report.diagnostic_counts else "disabled",
             "reference_publications":{k:v.isoformat() for k,v in truth.items()},
             "confirmed_publications":{k:v.isoformat() for k,v in actual.items()},
             "false_confirmations":sorted(k for k in actual if truth.get(k)!=actual[k]),
@@ -270,6 +271,8 @@ async def run_offline(fixtures, output, catalog=None):
     import uuid
     import httpx
     from fats_news.brain.site_learning import train_site,lookup_plan,replay,unavailable_result
+    import inspect
+    cache_supported="source_cache_path" in inspect.signature(replay).parameters
     raw=Path(fixtures).read_bytes()
     corpus=json.loads(raw)
     if corpus.get("schema")!=1:
@@ -285,7 +288,10 @@ async def run_offline(fixtures, output, catalog=None):
             item=day["responses"].get(key)
             if item is None:
                 return httpx.Response(404)
-            return httpx.Response(item.get("status",200),text=item["body"],headers=item.get("headers",{}))
+            headers=item.get("headers",{})
+            if headers.get("etag") and req.headers.get("if-none-match")==headers["etag"]:
+                return httpx.Response(304,headers={"etag":headers["etag"]})
+            return httpx.Response(item.get("status",200),text=item["body"],headers=headers)
         return httpx.MockTransport(handle)
     # Isolate all optional config and persistent stores from operator data.
     from unittest.mock import patch
@@ -317,9 +323,18 @@ async def run_offline(fixtures, output, catalog=None):
                         else:
                             result=unavailable_result(case["origin"],hours,study,now)
                         rows.append(offline_row(case,day,hours,"learned_uncached",result))
+                        if plan:
+                            kwargs={"source_cache_path":directory/"snapshots.sqlite3"} if cache_supported else {}
+                            # Prime with an identical held-out response, not
+                            # training data; both revisions perform this phase.
+                            await replay(plan[0],hours,now,requested=case["origin"],
+                                limits=limits,transport=transport(day),article_budget=plan[1].get("article_budget"),**kwargs)
+                            result,_,_,_=await replay(plan[0],hours,now,requested=case["origin"],
+                                limits=limits,transport=transport(day),article_budget=plan[1].get("article_budget"),**kwargs)
+                        rows.append(offline_row(case,day,hours,"learned_cached",result))
     aggregates=[]
     for h in (1,24,72):
-        for phase in ("unprofiled","learned_uncached"):
+        for phase in ("unprofiled","learned_uncached","learned_cached"):
             group=[r for r in rows if r["hours"]==h and r["phase"]==phase]
             times=[r["measurement"]["ms"] for r in group]
             aggregates.append({"hours":h,"phase":phase,"rows":len(group),
@@ -327,6 +342,7 @@ async def run_offline(fixtures, output, catalog=None):
                 "false_confirmations":sum(len(r["false_confirmations"]) for r in group),
                 "incomplete":sum(r["measurement"]["incomplete"] for r in group),
                 "requests":sum(r["measurement"]["requests"] for r in group),
+                "snapshot_hits":sum(r["measurement"]["diagnostic_counts"].get("source_snapshot_hits",0) for r in group),
                 "decoded_bytes":sum(r["measurement"]["decoded_bytes"] for r in group),
                 "offline_p50_ms":statistics.median(times),
                 "offline_p95_ms":statistics.quantiles(times,n=20,method="inclusive")[18]})
@@ -341,14 +357,46 @@ async def run_offline(fixtures, output, catalog=None):
     return report
 
 
+def replay_gate(base,current):
+    if base["fixture_sha256"]!=current["fixture_sha256"] or base["catalog_sha256"]!=current["catalog_sha256"]:
+        raise ValueError("Different benchmark inputs")
+    def key(r):
+        return r["site"],r["checked_at"],r["hours"],r["phase"]
+    before={key(r):r for r in base["rows"]}
+    after={key(r):r for r in current["rows"]}
+    if before.keys()!=after.keys():
+        raise ValueError("Different replay row sets")
+    regressions=[]
+    for k,r in after.items():
+        old=before[k]
+        if (old["limits"]!=r["limits"] or old["reference_publications"]!=r["reference_publications"]
+                or set(r["missing_exact_urls"])-set(old["missing_exact_urls"])
+                or set(r["false_confirmations"])-set(old["false_confirmations"])):
+            regressions.append(k)
+    warm=[r for r in current["rows"] if r["phase"]=="learned_cached"]
+    uncached=[r for r in current["rows"] if r["phase"]=="learned_uncached"]
+    savings=sum(r["measurement"]["decoded_bytes"] for r in uncached)-sum(r["measurement"]["decoded_bytes"] for r in warm)
+    hits=sum(r["measurement"]["diagnostic_counts"].get("source_snapshot_hits",0) for r in warm)
+    return {"regressions":regressions,"snapshot_hits":hits,"saved_decoded_bytes":savings,
+            "passed":not regressions and (not hits or savings>0)}
+
+
 def offline_main():
     p=argparse.ArgumentParser(description="Offline replay of saved synthetic HTTP responses")
     p.add_argument("--offline",action="store_true",required=True)
     p.add_argument("--fixtures",type=Path,required=True)
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--catalog",type=Path)
+    p.add_argument("--compare-base",type=Path,help="Directory containing a single saved base run")
     args=p.parse_args()
-    asyncio.run(run_offline(args.fixtures,args.output,args.catalog))
+    report=asyncio.run(run_offline(args.fixtures,args.output,args.catalog))
+    if args.compare_base:
+        inputs=list(args.compare_base.glob("*.json"))
+        if len(inputs)!=1:
+            raise ValueError("Expected one saved baseline")
+        gate=replay_gate(json.loads(inputs[0].read_text()),report)
+        print(json.dumps({"replay_gate":gate}))
+        return 0 if gate["passed"] and gate["snapshot_hits"]>0 else 2
     return 0
 
 

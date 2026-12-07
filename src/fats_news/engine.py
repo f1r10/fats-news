@@ -829,6 +829,15 @@ class NewsEngine:
                     )
                 )
 
+                # Only the known learned route uses conditional snapshots.
+                # Independent cold/audit/recovery discovery remains uncached.
+                snapshot_cache=None
+                if (plan.mode==ScanMode.FAST and not no_learn and not force_audit
+                        and not publication_changed and not federation_changed
+                        and os.getenv("FAST_NEWS_DISABLE_SOURCE_CACHE")!="1"):
+                    from fats_news.discovery.source_snapshot import SourceSnapshotCache,snapshot_path
+                    snapshot_cache=SourceSnapshotCache(snapshot_path(self.brain.db_path))
+                    client.source_snapshot_cache=snapshot_cache
                 candidate = await discover_sources(
                     client,
 
@@ -846,6 +855,11 @@ class NewsEngine:
                     html_profile=previous,
                     expand_inventory_urls=plan.rolling_inventory_urls,
                 )
+
+                client.source_snapshot_cache=None
+                if snapshot_cache is not None:
+                    report.diagnostic_counts["source_snapshot_hits"]=snapshot_cache.hits
+                    report.diagnostic_counts["source_snapshot_errors"]=snapshot_cache.errors
 
                 candidate.errors.extend(
                     policy.errors
@@ -1117,6 +1131,7 @@ class NewsEngine:
             "parser_id": o.parser_id, "success": o.success, "http_status": o.http_status,
             "items": o.items_found, "dated": o.dated_articles, "recent": o.recent_articles,
             "bytes": o.content_bytes, "ms": round(o.duration_ms, 3), "error": o.error,
+            "snapshot_revalidated":o.snapshot_revalidated,
         } for o in discovery.observations]
 
         report.errors = list(
@@ -1177,7 +1192,7 @@ class NewsEngine:
             if 'budget' in value or 'resourcelimit' in value:
                 return 'resource_budget'
             return 'other'
-        report.diagnostic_counts = dict(Counter(category(message) for message in report.errors))
+        report.diagnostic_counts.update(Counter(category(message) for message in report.errors))
         report.coverage_status = (
             "reference_audit_passed" if result.audit is not None and result.audit.usable
             and result.audit.passed and not discovery.truncated and not access_failure

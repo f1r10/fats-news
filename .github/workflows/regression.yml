@@ -24,8 +24,9 @@ jobs:
           ROOT="$PWD"
           git worktree add --detach "$RUNNER_TEMP/replay-base" 4a0e92c148deac318d2a5be24b5fb2c97b273525
           (cd "$RUNNER_TEMP/replay-base" && uv sync --locked --group dev && PYTHONPATH="$PWD/src" uv run --locked python "$ROOT/tools/acceptance_live.py" --offline --fixtures "$ROOT/tests/fixtures/replay/synthetic-v1.json" --output "$ROOT/replay-results/base")
-          uv run --locked python tools/acceptance_live.py --offline --fixtures tests/fixtures/replay/synthetic-v1.json --output replay-results/current
+          uv run --locked python tools/acceptance_live.py --offline --fixtures tests/fixtures/replay/synthetic-v1.json --output replay-results/current --compare-base replay-results/base
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: offline-replay
           path: replay-results/

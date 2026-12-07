@@ -397,7 +397,9 @@ def main():
         profile,proof=learned
         try:
             cache_path=None if args.no_learn or os.getenv("FAST_NEWS_DISABLE_METADATA_CACHE")=="1" else metadata_path(learning_path())
-            result,_,_,_=asyncio.run(replay(profile,args.hours,None,requested=args.url,limits=limits,article_budget=proof.get("article_budget"),cache_path=cache_path))
+            from fats_news.discovery.source_snapshot import snapshot_path
+            snapshots=None if args.no_learn or os.getenv("FAST_NEWS_DISABLE_SOURCE_CACHE")=="1" else snapshot_path(learning_path())
+            result,_,_,_=asyncio.run(replay(profile,args.hours,None,requested=args.url,limits=limits,article_budget=proof.get("article_budget"),cache_path=cache_path,source_cache_path=snapshots))
         except (ValueError,OSError,RuntimeError) as exc:
             parser.error(str(exc))
         if partial_mode:

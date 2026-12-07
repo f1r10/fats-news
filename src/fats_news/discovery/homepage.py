@@ -100,6 +100,7 @@ class AccessPolicy:
     authorized_source_roots: tuple[str, ...] = ()
     federation_failed: bool = False
     external_source_hints: list[str] = field(default_factory=list)
+    robots_fingerprint: str | None = None
 
     def record_external_hint(self, url: str) -> None:
         # Hints are diagnostics only: never fetch an unapproved origin.
@@ -213,6 +214,9 @@ async def discover_robots(
         )
 
         response = probe.response
+        from hashlib import sha256
+        policy.robots_fingerprint=sha256(
+            f"{response.url}\n{response.status_code}\n".encode()+response.content).hexdigest()
 
         root = probe.canonical_origin
 

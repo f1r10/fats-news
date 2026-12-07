@@ -614,7 +614,8 @@ def trace(discovery):
     return [{"url":o.url,"final_url":o.final_url,"kind":o.kind.value,
              "parser_id":o.parser_id,"success":o.success,"http_status":o.http_status,
              "items":o.items_found,"dated":o.dated_articles,"recent":o.recent_articles,
-             "ms":round(o.duration_ms,2),"bytes":o.content_bytes,"error":o.error}
+             "ms":round(o.duration_ms,2),"bytes":o.content_bytes,"error":o.error,
+             "snapshot_revalidated":o.snapshot_revalidated}
             for o in discovery.observations]
 
 
@@ -701,7 +702,7 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
 
 
 @isolated_publication_scan
-async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,pacing=None,article_budget=None,cache_path=None):
+async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,pacing=None,article_budget=None,cache_path=None,source_cache_path=None):
     """Only compiled sources plus explicit pagination. Never cold-discover."""
     now = clock(now)
     if article_budget is not None and (type(article_budget)!=int or not 0<=article_budget<=40):
@@ -719,6 +720,7 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
     discovery = SourceDiscovery()
     reason = None
     cache=None
+    source_cache=None
     execution_profile=profile
     archive_groups=[]
     archive_resolution=[]
@@ -741,6 +743,10 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
                 client.article_request_budget=ArticleRequestBudget(min(article_budget,int(os.getenv("FAST_NEWS_MAX_ARTICLE_REQUESTS","40"))))
             policy = await discover_robots(client,root,exact_origin=True)
             await authorize_external_sources(client,policy,approved)
+            if source_cache_path is not None and not blocked(client,policy):
+                from fats_news.discovery.source_snapshot import SourceSnapshotCache
+                source_cache=SourceSnapshotCache(source_cache_path)
+                client.source_snapshot_cache=source_cache
             if policy.root_url!=root or blocked(client,policy):
                 reason = "learned_access_restricted"
                 discovery.errors.extend(policy.errors)
@@ -799,6 +805,8 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
         discovered_sources=roots,executed_sources=discovery.executed_urls,
         source_trace=trace(discovery),diagnostic_counts={"article_aliases_collapsed":aliases_collapsed,
             "metadata_cache_hits":len(cache.hits) if cache else 0,"metadata_cache_errors":cache.errors if cache else 0,
+            "source_snapshot_hits":source_cache.hits if source_cache else 0,
+            "source_snapshot_errors":source_cache.errors if source_cache else 0,
             "window_publication_conflicts":len(conflicts),
             "resolved_publication_conflicts":sum(bool(a.metadata.get("publication_conflict_resolved")) for a in articles)})
     for message in dict.fromkeys("Resolved current archive from "+entry["index"]+": "+", ".join(entry["current"]) for entry in archive_resolution):

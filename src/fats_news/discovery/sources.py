@@ -157,6 +157,7 @@ class SourceObservation:
     http_status: int | None = None
 
     error: str | None = None
+    snapshot_revalidated: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -245,10 +246,15 @@ async def fetch_source(
         html_budget = 0
 
     try:
+        cache=client.source_snapshot_cache
+        scope=cache.scope(policy,url) if cache is not None else None
+        saved=cache.lookup(scope,url,checked_at) if scope else None
+        options={"conditional_headers":saved.headers} if saved is not None else {}
 
         response = await client.get(
             url,
             url_guard=guard,
+            **options,
             secure_source_redirect=(urlsplit(url).scheme == "https" and (
                 "sitemap" in urlsplit(url).path.lower()
                 or urlsplit(url).path.lower().endswith((".xml", ".xml.gz", ".rss", ".atom"))
@@ -264,12 +270,13 @@ async def fetch_source(
             response.content
         )
 
-        if response.status_code != 200:
-
-            observation.error = (
-                f"HTTP {response.status_code}"
-            )
-
+        reused=(response.status_code==304 and saved is not None
+                and response.url==url and cache.compatible_304(saved,response))
+        if response.status_code != 200 and not reused:
+            if scope:
+                cache.invalidate(scope,url,checked_at)
+            observation.error = ("HTTP 304 without compatible source snapshot"
+                                 if response.status_code==304 else f"HTTP {response.status_code}")
             return SourceFetch(observation)
 
         parsing_started = time.perf_counter()
@@ -277,13 +284,24 @@ async def fetch_source(
         try:
 
             try:
-                document = registry.parse(
-                    response.content,
-                    response.url,
-                    extra_limit=client.decoded_document_budget(),
-                    account=client.account_decoded_document,
-                    allow_custom_json=policy.in_scope(response.url),
-                )
+                if reused:
+                    document=saved.document
+                    observation.snapshot_revalidated=True
+                    cache.hits+=1
+                else:
+                    # Invalidate the previous representation before parsing a
+                    # fresh response; a malformed 200 must not retain it.
+                    if scope:
+                        cache.invalidate(scope,url,checked_at)
+                    document = registry.parse(
+                        response.content,
+                        response.url,
+                        extra_limit=client.decoded_document_budget(),
+                        account=client.account_decoded_document,
+                        allow_custom_json=policy.in_scope(response.url),
+                    )
+                    if scope and response.url==url:
+                        cache.store(scope,url,checked_at,response,document)
 
             except UnsupportedDocument:
 
@@ -347,7 +365,8 @@ async def fetch_source(
                 observation.parsing_duration_ms
             )
 
-        client.metrics.parsed_documents += 1
+        if not reused:
+            client.metrics.parsed_documents += 1
 
         warnings = []
         pagination_incomplete = False

@@ -168,6 +168,8 @@ class HTTPClient:
         self.max_source_documents = max_source_documents
         self.source_documents = 0
         self.article_request_budget = None
+        self.source_snapshot_cache = None
+        self._conditional_headers = ContextVar("conditional_source_headers",default=None)
         self._archive_ceiling = ContextVar("archive_ceiling", default=None)
         self.deadline = time.monotonic() + max_elapsed_seconds
         self.resource_limited = False
@@ -352,6 +354,7 @@ class HTTPClient:
                 async with self._client.stream(
                     "GET",
                     url,
+                    headers=self._conditional_headers.get(),
                 ) as response:
 
                     headers = httpx.Headers(
@@ -489,6 +492,7 @@ class HTTPClient:
         *,
         url_guard: Callable[[str], bool] | None = None,
         secure_source_redirect: bool = False,
+        conditional_headers: dict[str,str] | None = None,
     ) -> HTTPResponse:
 
         started = time.perf_counter()
@@ -509,7 +513,14 @@ class HTTPClient:
             self._check_budget()
             try:
                 async with asyncio.timeout(max(0.001, self.deadline - time.monotonic())):
-                    response = await self._request_with_retry(current_url)
+                    # Validators belong to the exact requested resource.
+                    # Never forward them to a redirect destination.
+                    token=self._conditional_headers.set(
+                        conditional_headers if redirect_count==0 else None)
+                    try:
+                        response = await self._request_with_retry(current_url)
+                    finally:
+                        self._conditional_headers.reset(token)
             except TimeoutError as exc:
                 self.resource_limited = True
                 raise ScanResourceLimit("Shared scan time budget exhausted") from exc
