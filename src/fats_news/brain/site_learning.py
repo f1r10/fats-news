@@ -620,7 +620,7 @@ def trace(discovery):
             for o in discovery.observations]
 
 
-async def browser_learning_probe(client, policy, discovery, hours, now, *, renderer=None):
+async def browser_learning_probe(client, policy, discovery, hours, now, *, renderer=None, transport=None):
     """Observe permitted JS sources once, then test public endpoints by HTTP.
 
     The browser shares the training request/time/byte budget and pacing.
@@ -643,7 +643,7 @@ async def browser_learning_probe(client, policy, discovery, hours, now, *, rende
     if min(budget.values()) <= 0 or budget["max_requests"] < 3:
         return discovery
     out = await render_page(root, hours, now=now, verify_candidates=8,
-        renderer=renderer, client_factory=partial(SiteLearningClient,pacing=client.pacing),
+        renderer=renderer, transport=transport, client_factory=partial(SiteLearningClient,pacing=client.pacing),
         **budget)
     report = browser_report(out, root, hours, now)
     for key, value in asdict(report.metrics).items():

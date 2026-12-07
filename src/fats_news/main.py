@@ -414,9 +414,11 @@ def main():
             from fats_news.discovery.automatic_recovery import browser_report
             from datetime import datetime, timezone
             now=datetime.now(timezone.utc)
-            browser=asyncio.run(render_page(browser_root,args.hours,now=now,verify_candidates=8,**limits))
-            result=EngineResult(browser_report(browser,browser_root,args.hours,now),
+            rendered=asyncio.run(render_page(browser_root,args.hours,now=now,verify_candidates=8,**limits))
+            result=EngineResult(browser_report(rendered,browser_root,args.hours,now),
                 ExecutionPlan(mode=ScanMode.BROWSER),reasons=["learned_browser_required","coverage_unverified"])
+            browser={"attempted":True,"route":"learned_browser_required","status":rendered["status"],
+                     "confirmed":len(result.report.confirmed),"metrics":rendered["metrics"]}
         elif not args.learned_only and safe_unlearned_fallback(study,args.hours):
             # One bounded ordinary engine attempt, not a full deep study or
             # automatic browser cascade. Preserve the SITE-LEARN database.

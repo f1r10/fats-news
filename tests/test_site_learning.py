@@ -351,34 +351,39 @@ async def test_aawsat_alias_overlap_eliminates_article_fetches_and_redundant_hom
 
 
 @pytest.mark.asyncio
-async def test_deep_training_activates_without_repeated_cost_experiments(tmp_path, monkeypatch):
+async def test_deep_training_activates_html_plan_without_repeated_cost_experiments(tmp_path, monkeypatch):
     from fats_news.brain import site_learning as sl
     from fats_news.brain.models import SiteProfile, SourcePlan
-    from fats_news.core.models import SourceKind, ScanMetrics
+    from fats_news.brain.coverage import ValidationResult
+    from fats_news.core.models import SourceKind, ScanMetrics, DiscoveryReport, ScanMode
+    from fats_news.brain.planner import ExecutionPlan
     from fats_news.discovery.sources import SourceDiscovery, SourceObservation
     from fats_news.parsers.registry import ParserRegistry
     rows = ParserRegistry().parse(feed().encode(), FEED).articles
-    reference = SourceDiscovery(articles=rows, source_articles={FEED: rows},
-        observations=[SourceObservation(url=FEED, success=True, kind=SourceKind.RSS,
-            parser_id="rss", parser_version=1, articles_found=4, dated_articles=4, recent_articles=2)],
+    reference = SourceDiscovery(articles=rows, source_articles={ROOT: rows},
+        observations=[SourceObservation(url=ROOT, success=True, kind=SourceKind.HTML_LISTING,
+            parser_id="html_listing", parser_version=1, articles_found=4, dated_articles=4, recent_articles=2)],
         truncated=True)
     async def explore(*args, **kwargs):
         return reference, ScanMetrics(), ROOT, None, None, False
     monkeypatch.setattr(sl, "explore", explore)
     profile = SiteProfile(ROOT, learned_window_hours=24, sources=(
-        SourcePlan(FEED, SourceKind.RSS, "rss", observed_window_hours=125, date_quality=1),))
+        SourcePlan(ROOT, SourceKind.HTML_LISTING, "html_listing", observed_window_hours=125, date_quality=1),))
     monkeypatch.setattr(sl, "choose_profile", lambda *args: profile)
     calls = []
-    def handler(req):
-        calls.append(str(req.url))
-        if req.url.path == "/robots.txt":
-            return httpx.Response(200, text="User-agent: *\nAllow: /")
-        assert str(req.url) == FEED
-        return httpx.Response(200, text=feed())
+    async def replay(profile, hours, now, **kwargs):
+        calls.append(kwargs)
+        report = DiscoveryReport(ROOT,now,hours,articles=sl.result_articles(reference,hours,now),
+            metrics=ScanMetrics(http_requests=42))
+        result = sl.EngineResult(report,ExecutionPlan(mode=ScanMode.FAST),
+            validation=ValidationResult(valid=True,requires_recovery=False))
+        return result,reference,None,True
+    monkeypatch.setattr(sl,"replay",replay)
     evidence = await sl.train_site(ROOT, (24,), path=tmp_path/"study.sqlite3", now=NOW,
-        deep=True, accept_provisional=True, transport=httpx.MockTransport(handler))
+        deep=True, accept_provisional=True)
     assert evidence["windows"][0]["activated"], evidence
-    assert calls == [ROOT+"robots.txt", FEED]
+    assert len(calls)==1
+    assert evidence["windows"][0]["replay_metrics"]["http_requests"]==42
 
 
 @pytest.mark.asyncio
@@ -986,3 +991,39 @@ async def test_browser_only_observation_saves_no_http_plan(tmp_path,monkeypatch)
     assert sl.learned_browser_root(ROOT,24,study)==ROOT
     assert sl.lookup_plan(ROOT,24,path)[0] is None
     assert sl.lookup_partial_plan(ROOT,24,path) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped",[False,True])
+async def test_browser_learning_replays_only_public_observed_structured_source(stopped):
+    from fats_news.brain.site_learning import browser_learning_probe,SiteLearningClient,confirmed_map
+    from fats_news.discovery.sources import SourceDiscovery
+    from fats_news.discovery.homepage import AccessPolicy
+    from datetime import timedelta
+    endpoint=ROOT+"latest.json"
+    rows=[{"url":ROOT+"news/rendered","publishedAt":int((NOW-timedelta(minutes=5)).timestamp()*1000),
+           "title":"Rendered news"}]
+    payload=json.dumps(rows).encode()
+    calls=[]
+    async def renderer(*a,**kw):
+        return b"<html><body></body></html>",[(endpoint,payload)],[],stopped
+    def handler(req):
+        calls.append(str(req.url))
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if str(req.url)==endpoint:
+            return httpx.Response(200,content=payload,headers={"content-type":"application/json"})
+        assert str(req.url)==ROOT
+        return httpx.Response(200,text="<html></html>",headers={"content-type":"text/html"})
+    transport=httpx.MockTransport(handler)
+    async with SiteLearningClient(transport=transport,retries=0) as client:
+        out=await browser_learning_probe(client,AccessPolicy(ROOT,allowed=True),SourceDiscovery(),
+            24,NOW,renderer=renderer,transport=transport)
+        assert client.metrics.http_requests==len(calls)
+    if stopped:
+        assert out.browser_status=="browser_access_restricted"
+        assert endpoint not in calls and not out.articles
+    else:
+        assert out.browser_status=="browser_results" and not out.browser_only
+        assert endpoint in calls and endpoint in out.source_articles
+        assert len(confirmed_map(out,24,NOW))==1
