@@ -891,6 +891,20 @@ async def optimize_article_budget(profile,reference,baseline,hours,now,*,target,
     return None,None,trials,False
 
 
+def partial_reasons_allowed(validation_reasons, execution_reasons, *, hours):
+    """Low aggregate date quality is not evidence that every URL is invalid.
+
+    For the primary 24-hour use case, allow individually confirmed rows from
+    a successfully parsed source to support an explicitly incomplete plan.
+    Access, parser drift, missing sources and other failures still fail closed.
+    """
+    def acceptable(reason, allowed):
+        return reason in allowed or (hours == 24 and reason.startswith("low_date_quality:"))
+    return (all(acceptable(r, {"source_budget_exhausted"}) for r in validation_reasons)
+            and all(acceptable(r, {"publication_conflict", "source_budget_exhausted",
+                                   "pagination_incomplete"}) for r in execution_reasons))
+
+
 async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provisional=False,
                      transport=None,train_limits=None,replay_limits=None,deep=False,cache_path=None,include_results=False):
     target=target_origin(target)
@@ -1004,8 +1018,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
             execution_issues=set(result.reasons)-{"explicit_learned_plan","coverage_unverified"}
             if (accept_provisional and result.report.confirmed and proof["date_conflicts"]==0
                     and reason in (None,"learned_plan_needs_revalidation")
-                    and valid_reasons <= {"source_budget_exhausted"}
-                    and execution_issues <= {"publication_conflict","source_budget_exhausted","pagination_incomplete"}
+                    and partial_reasons_allowed(valid_reasons,execution_issues,hours=hours)
                     and not (result.validation.failed_sources or result.validation.missing_sources
                              or result.validation.changed_sources)):
                 rank=(proof["observed_recall"] or 0,proof["replay_count"],-proof["replay_unresolved_conflicts"],-attempt["http_requests"])

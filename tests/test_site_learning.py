@@ -920,3 +920,17 @@ async def test_restricted_learning_exports_observed_results_without_activating_o
     assert sl.lookup_partial_plan(ROOT,24,path) is None
     with sqlite3.connect(path) as db:
         assert url not in "\n".join(db.iterdump())
+
+
+@pytest.mark.parametrize("hours,valid,execution,expected",[
+    (24, {"low_date_quality:https://publisher.example.com/feed"}, {"low_date_quality:https://publisher.example.com/feed"}, True),
+    (24, {"low_date_quality:https://publisher.example.com/feed"}, {"publication_conflict"}, True),
+    (24, {"failed_primary_sources"}, {"low_date_quality:https://publisher.example.com/feed"}, False),
+    (24, {"source_structure_changed"}, set(), False),
+    (24, set(), {"missing_or_failed_planned_source"}, False),
+    (24, set(), {"learned_access_restricted"}, False),
+    (72, {"low_date_quality:https://publisher.example.com/feed"}, set(), False),
+])
+def test_partial_date_quality_gate(hours,valid,execution,expected):
+    from fats_news.brain.site_learning import partial_reasons_allowed
+    assert partial_reasons_allowed(valid,execution,hours=hours) is expected
