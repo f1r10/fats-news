@@ -1722,7 +1722,8 @@ async def discover_sources(
     if deferred_unhealthy:
         result.errors.append(f"Deferred {len(deferred_unhealthy)} sources in repeatedly invalid XML families; coverage is provisional")
     if deferred_costly:
-        result.errors.append(f"Deferred {len(deferred_costly)} expensive source(s) before shared resource exhaustion; sources not checked; coverage is provisional")
+        label="expensive inventory source(s)" if inventory_lane else "expensive ordinary sitemap siblings"
+        result.errors.append(f"Deferred {len(deferred_costly)} {label} before shared resource exhaustion; sources not checked; coverage is provisional")
 
     if deferred_archives:
 
