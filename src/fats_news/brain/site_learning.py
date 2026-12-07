@@ -585,11 +585,37 @@ async def corroborate(discovery,client,policy,profile,hours,now,*,deep=False):
     discovery.errors.extend(errors)
 
 
+def date_diagnostics(discovery):
+    """Bounded raw date examples, not article contents or URL histories."""
+    from collections import Counter
+    output=[]
+    for observation in discovery.observations:
+        rows=discovery.source_articles.get(observation.url,())
+        missing=[a for a in rows if a.published_at is None and not a.metadata.get("publication_conflict")]
+        if not missing:
+            continue
+        examples=[]
+        fields=Counter()
+        for a in missing:
+            field=a.metadata.get("publication_field") or a.discovery_method or "unknown"
+            fields[str(field)[:100]]+=1
+            raw=a.metadata.get("publication_raw") or a.metadata.get("feed_date_raw") or []
+            if isinstance(raw,str):
+                raw=[raw]
+            for value in raw if isinstance(raw,(list,tuple)) else ():
+                if isinstance(value,str) and len(value)<=160 and value not in examples and len(examples)<5:
+                    examples.append(value)
+        output.append({"source":observation.url,"undated":len(missing),
+                       "fields":dict(fields.most_common(8)),"raw_date_examples":examples})
+    return output[:24]
+
+
 def trace(discovery):
     return [{"url":o.url,"final_url":o.final_url,"kind":o.kind.value,
              "parser_id":o.parser_id,"success":o.success,"http_status":o.http_status,
              "items":o.items_found,"dated":o.dated_articles,"recent":o.recent_articles,
-             "ms":round(o.duration_ms,2),"bytes":o.content_bytes,"error":o.error}
+             "ms":round(o.duration_ms,2),"bytes":o.content_bytes,"error":o.error,
+             "snapshot_revalidated":o.snapshot_revalidated}
             for o in discovery.observations]
 
 
@@ -608,7 +634,7 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
         if deep:
             from fats_news.discovery.articles import ArticleRequestBudget
             client.article_request_budget=ArticleRequestBudget(160)
-        home = await discover_homepage(client,target)
+        home = await discover_homepage(client,target,feed_directory_limit=64 if deep else 32)
         policy = home.policy
         root = policy.root_url
         zone,calendar = select_publication_settings(root,target)
@@ -647,8 +673,9 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
             first=SourceDiscovery()
             if candidates and not client.resource_limited:
                 first=await discover_sources(client,candidates,policy,hours=hours,now=now,
-                    max_sources=min(36 if deep else 24,budget["max_source_documents"]),follow_indexes=True,
-                    prefer_wordpress=True,reserve_recovery=not deep,preferred_root_urls=set(preferred))
+                    max_sources=min(min(64,max(36,len(home.feed_urls)+8)) if deep else 24,budget["max_source_documents"]),follow_indexes=True,
+                    prefer_wordpress=True,reserve_recovery=not deep,preferred_root_urls=set(preferred),
+                    verify_structured_unknown=deep)
             second=SourceDiscovery()
             if not deep and structured_boundary(first,hours,now) and not first.pagination_incomplete:
                 # Deliberately incomplete reference. The operator must opt
@@ -675,7 +702,7 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
 
 
 @isolated_publication_scan
-async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,pacing=None,article_budget=None,cache_path=None):
+async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,pacing=None,article_budget=None,cache_path=None,source_cache_path=None):
     """Only compiled sources plus explicit pagination. Never cold-discover."""
     now = clock(now)
     if article_budget is not None and (type(article_budget)!=int or not 0<=article_budget<=40):
@@ -693,6 +720,7 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
     discovery = SourceDiscovery()
     reason = None
     cache=None
+    source_cache=None
     execution_profile=profile
     archive_groups=[]
     archive_resolution=[]
@@ -715,6 +743,10 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
                 client.article_request_budget=ArticleRequestBudget(min(article_budget,int(os.getenv("FAST_NEWS_MAX_ARTICLE_REQUESTS","40"))))
             policy = await discover_robots(client,root,exact_origin=True)
             await authorize_external_sources(client,policy,approved)
+            if source_cache_path is not None and not blocked(client,policy):
+                from fats_news.discovery.source_snapshot import SourceSnapshotCache
+                source_cache=SourceSnapshotCache(source_cache_path)
+                client.source_snapshot_cache=source_cache
             if policy.root_url!=root or blocked(client,policy):
                 reason = "learned_access_restricted"
                 discovery.errors.extend(policy.errors)
@@ -769,9 +801,12 @@ async def replay(profile,hours,now,*,requested=None,limits=None,transport=None,p
     report = DiscoveryReport(root,now,hours,mode=ScanMode.FAST,incomplete=True,
         status=reason or ("learned_results" if any(a.date_status.value=="CONFIRMED" for a in articles) else "learned_no_recent_observed"),
         articles=articles,metrics=metrics,errors=list(discovery.errors),
+        window_supported=bool(horizon and reason is None),
         discovered_sources=roots,executed_sources=discovery.executed_urls,
         source_trace=trace(discovery),diagnostic_counts={"article_aliases_collapsed":aliases_collapsed,
             "metadata_cache_hits":len(cache.hits) if cache else 0,"metadata_cache_errors":cache.errors if cache else 0,
+            "source_snapshot_hits":source_cache.hits if source_cache else 0,
+            "source_snapshot_errors":source_cache.errors if source_cache else 0,
             "window_publication_conflicts":len(conflicts),
             "resolved_publication_conflicts":sum(bool(a.metadata.get("publication_conflict_resolved")) for a in articles)})
     for message in dict.fromkeys("Resolved current archive from "+entry["index"]+": "+", ".join(entry["current"]) for entry in archive_resolution):
@@ -857,7 +892,7 @@ async def optimize_article_budget(profile,reference,baseline,hours,now,*,target,
 
 
 async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provisional=False,
-                     transport=None,train_limits=None,replay_limits=None,deep=False,cache_path=None):
+                     transport=None,train_limits=None,replay_limits=None,deep=False,cache_path=None,include_results=False):
     target=target_origin(target)
     now=clock(now)
     windows=tuple(sorted(set(windows)))
@@ -883,6 +918,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
                                 "dated":o.dated_articles,"recent":o.recent_articles,
                                 "ms":round(o.duration_ms,2),"http_status":o.http_status}
                                for o in reference.observations if stable_root(o.url)][:120],
+              "date_diagnostics":date_diagnostics(reference),
               "source_failures":sum(not o.success for o in reference.observations),
               "failure_status_counts":{str(code):sum(not o.success and o.http_status==code for o in reference.observations)
                 for code in sorted({o.http_status for o in reference.observations if not o.success and o.http_status is not None})}}
@@ -892,7 +928,9 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
     stop_cause="reference_access_or_transport_failure" if restricted else None
     rejected=set()
     for hours in windows:
-        proof={"hours":hours,"activated":False}
+        # Report the actual deduplicated observations even if replay must
+        # stop for access restrictions. This is not a successful plan.
+        proof={"hours":hours,"activated":False,"reference_count":len(confirmed_map(reference,hours,now))}
         evidence["windows"].append(proof)
         if stop:
             proof["status"]="previous_stage_stopped"
@@ -1029,6 +1067,14 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
         evidence["source_memory_preserved"]=True
     persist_study(path,target,now,evidence,active,partial if not stop else (),
         revoke_partial_windows=windows if not accept_provisional and not stop else ())
+    # Export only on request, after persistence: article URLs/titles never
+    # enter the learning database. No request is made by this export.
+    if include_results:
+        evidence["reference_results"]=[{"url":a.url,"title":a.title,
+            "published_at":a.published_at.isoformat(),"date_status":a.date_status.value}
+            for a in sorted(result_articles(reference,max(windows),now),
+                key=lambda a:a.published_at or datetime.min.replace(tzinfo=timezone.utc),reverse=True)
+            if a.date_status.value=="CONFIRMED"]
     return evidence
 
 
@@ -1148,6 +1194,25 @@ def lookup_legacy_replay(target,hours,study,*,brain_path=None):
     return profile,{"status":"legacy_brain_partial","coverage":"unverified"}
 
 
+def safe_unlearned_fallback(study,hours):
+    """A failed learning run must not disable ordinary discovery forever.
+
+    Only known non-access/non-resource outcomes qualify. Do not retry an
+    explicitly restricted or interrupted study through a different route.
+    """
+    if not study or study.get("restricted"):
+        return False
+    terminal={"previous_stage_stopped","learned_access_restricted","learned_source_policy_changed",
+              "learned_configuration_changed","learned_resource_limit","optimization_stopped"}
+    rows=study.get("windows",())
+    if any(w.get("status") in terminal for w in rows):
+        return False
+    eligible={"no_verified_recent_source","observed_recall_below_threshold",
+              "activation_requirements_not_met","learned_plan_needs_revalidation",
+              "dynamic_archive_requires_adapter","learned_archive_resolution_failed","partial_saved"}
+    return bool(rows) and all(w.get("activated") or w.get("status") in eligible for w in rows)
+
+
 def unavailable_result(target,hours,study,now=None):
     report=DiscoveryReport(target_origin(target),clock(now),hours,mode=ScanMode.RECOVERY,
         status="site_learning_required",incomplete=True,
@@ -1214,7 +1279,7 @@ async def batch_sites(targets,windows,*,workers=3,refresh=False,path=None,deep=F
 def compact_batch(evidence):
     return {**{k:v for k,v in evidence.items() if k!="results"},
         "results":[{"origin":r["origin"],**({"error":r["error"]} if "error" in r else {}),
-            **{k:r[k] for k in ("restricted","reference_warnings","source_failures","failure_status_counts") if k in r},
+            **{k:r[k] for k in ("restricted","reference_warnings","source_failures","failure_status_counts","date_diagnostics") if k in r},
             "windows":[{k:v for k,v in w.items() if k in {
                 "hours","status","healthy","activated","partial","partial_saved","confirmed",
                 "reference_count","replay_count","observed_recall","date_conflicts",
@@ -1237,12 +1302,15 @@ def main(argv=None):
     p.add_argument("--confirm-authorized",action="store_true")
     p.add_argument("--accept-provisional",action="store_true",help="Activate a matching bounded replay even if reference coverage is incomplete")
     p.add_argument("--deep",action="store_true",help="Use a deeper reference and independently benchmark smaller runtime article budgets")
+    p.add_argument("--include-results",action="store_true",help="Include current confirmed reference URLs in single-site JSON even if learning stops; not stored in Brain")
     modes=p.add_mutually_exclusive_group()
     modes.add_argument("--show",action="store_true",help="Read latest learning evidence without network access")
     modes.add_argument("--inventory",action="store_true",help="List stored active and partial plans without network access")
     modes.add_argument("--refresh",action="store_true",help="Check existing learned plans without broad discovery")
     args=p.parse_args(argv)
     try:
+        if args.include_results and (args.domains_file or args.inventory or args.show or args.refresh):
+            p.error("--include-results requires single-site training")
         if args.inventory:
             print(json.dumps(stored_plan_inventory(),indent=2,ensure_ascii=False))
             return 0
@@ -1269,7 +1337,7 @@ def main(argv=None):
             evidence=asyncio.run(refresh_site(args.site,windows,cache_path=cache_path))
             print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
             return 0 if all(w["healthy"] for w in evidence["windows"]) else 2
-        evidence=asyncio.run(train_site(args.site,windows,accept_provisional=args.accept_provisional,deep=args.deep,cache_path=cache_path))
+        evidence=asyncio.run(train_site(args.site,windows,accept_provisional=args.accept_provisional,deep=args.deep,cache_path=cache_path,include_results=args.include_results))
         print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
         return 0 if any(w["activated"] or w.get("partial_saved") for w in evidence["windows"]) else 2
     except (ValueError,OSError,sqlite3.Error) as exc:

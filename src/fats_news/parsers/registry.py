@@ -296,19 +296,26 @@ def parse_rss(root, base_url: str) -> ParsedDocument:
         if not url:
             continue
 
-        result.articles.append(
-            Article(
-                url=url,
-                title=child_text(item, "title"),
-                published_at=publisher_publication(child_text(item, "pubDate"), url),
-                source=source,
-                discovery_method="rss",
-                metadata={
-                    "publication_field": "pubDate",
-                    "publication_raw": (child_text(item, "pubDate") or "")[:160] or None,
-                },
-            )
-        )
+        # Some otherwise valid RSS publishers emit a lowercase pubdate.
+        # Accept the explicit field only; never substitute lastBuildDate,
+        # channel dates, modification dates or unrelated XML namespaces.
+        fields=[(child.tag,clean_text("".join(child.itertext()))) for child in item
+                if isinstance(child.tag,str) and child.tag.lower()=="pubdate"]
+        fields=[(key,value) for key,value in fields if value]
+        evidence=[(key,publisher_publication(value,url)) for key,value in fields]
+        dates={stamp for _,stamp in evidence if stamp is not None}
+        conflict=len(dates)>1 or (len({value for _,value in fields})>1
+                                  and any(stamp is None for _,stamp in evidence))
+        metadata={"publication_field":fields[0][0] if fields else "pubDate",
+                  "publication_raw":fields[0][1][:160] if fields else None}
+        if conflict:
+            metadata["publication_conflict"]=True
+            metadata["publication_candidates"]=sorted(stamp.isoformat() for stamp in dates)
+            metadata["publication_evidence"]=[{"field":key,"value":stamp.isoformat()}
+                for key,stamp in evidence if stamp is not None]
+        result.articles.append(Article(url=url,title=child_text(item,"title"),
+            published_at=next(iter(dates)) if len(dates)==1 and not conflict else None,
+            source=source,discovery_method="rss",metadata=metadata))
 
     return result
 

@@ -168,7 +168,10 @@ class HTTPClient:
         self.max_source_documents = max_source_documents
         self.source_documents = 0
         self.article_request_budget = None
+        self.source_snapshot_cache = None
+        self._conditional_headers = ContextVar("conditional_source_headers",default=None)
         self._archive_ceiling = ContextVar("archive_ceiling", default=None)
+        self._archive_request_ceiling = ContextVar("archive_request_ceiling",default=None)
         self.deadline = time.monotonic() + max_elapsed_seconds
         self.resource_limited = False
         # Mock transports are isolated from live traffic and other tests.
@@ -286,15 +289,18 @@ class HTTPClient:
             )
 
     @contextmanager
-    def discretionary_archive(self, enabled):
+    def discretionary_archive(self, enabled, *, reserve_requests=0):
         # Per-task scope: never impose this ceiling on an independent feed
         # fetched concurrently. All tasks still obey the hard shared limits.
         cap = int(self.max_total_bytes * .75) if enabled and self.max_total_bytes >= 4 * 1024 * 1024 else None
         token = self._archive_ceiling.set(cap)
+        request_cap=max(0,self.max_requests-reserve_requests) if enabled and reserve_requests else None
+        request_token=self._archive_request_ceiling.set(request_cap)
         try:
             yield
         finally:
             self._archive_ceiling.reset(token)
+            self._archive_request_ceiling.reset(request_token)
 
     def _check_archive_ceiling(self):
         cap = self._archive_ceiling.get()
@@ -308,6 +314,9 @@ class HTTPClient:
             self.resource_limited = True
             raise ScanResourceLimit("Shared scan resource budget exhausted")
         self._check_archive_ceiling()
+        request_cap=self._archive_request_ceiling.get()
+        if request_cap is not None and self.metrics.http_requests>=request_cap:
+            raise SourceExpansionDeferred("Inventory request reserve reached; source not checked")
 
     def decoded_document_budget(self):
         """Remaining budget for an additionally compressed source body."""
@@ -352,6 +361,7 @@ class HTTPClient:
                 async with self._client.stream(
                     "GET",
                     url,
+                    headers=self._conditional_headers.get(),
                 ) as response:
 
                     headers = httpx.Headers(
@@ -489,6 +499,7 @@ class HTTPClient:
         *,
         url_guard: Callable[[str], bool] | None = None,
         secure_source_redirect: bool = False,
+        conditional_headers: dict[str,str] | None = None,
     ) -> HTTPResponse:
 
         started = time.perf_counter()
@@ -509,7 +520,14 @@ class HTTPClient:
             self._check_budget()
             try:
                 async with asyncio.timeout(max(0.001, self.deadline - time.monotonic())):
-                    response = await self._request_with_retry(current_url)
+                    # Validators belong to the exact requested resource.
+                    # Never forward them to a redirect destination.
+                    token=self._conditional_headers.set(
+                        conditional_headers if redirect_count==0 else None)
+                    try:
+                        response = await self._request_with_retry(current_url)
+                    finally:
+                        self._conditional_headers.reset(token)
             except TimeoutError as exc:
                 self.resource_limited = True
                 raise ScanResourceLimit("Shared scan time budget exhausted") from exc

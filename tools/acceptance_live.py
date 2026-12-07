@@ -66,20 +66,25 @@ def publication_map(result):
 
 
 def compare(baseline, candidate):
-    matched=baseline.keys() & candidate.keys()
-    return {'reference':len(baseline),'matched':len(matched),'missing':len(baseline.keys()-candidate.keys()),
-            'extra':len(candidate.keys()-baseline.keys()),'date_conflicts':sum(baseline[k]!=candidate[k] for k in matched),
+    overlap=baseline.keys() & candidate.keys()
+    matched={k for k in overlap if baseline[k]==candidate[k]}
+    return {'reference':len(baseline),'matched':len(matched),'missing':len(baseline.keys()-matched),
+            'extra':len(candidate.keys()-baseline.keys()),'date_conflicts':len(overlap-matched),
             'recall':len(matched)/len(baseline) if baseline else None,
             'missing_urls':sorted(baseline.keys()-candidate.keys()),
+            'missing_exact_urls':sorted(baseline.keys()-matched),
             'extra_urls':sorted(candidate.keys()-baseline.keys()),
             'date_conflict_details':[{'url':k,'reference':baseline[k].isoformat(),
                                       'candidate':candidate[k].isoformat()}
-                                     for k in sorted(matched) if baseline[k]!=candidate[k]]}
+                                     for k in sorted(overlap) if baseline[k]!=candidate[k]]}
 
 
 def summary(result):
     r=result.report;m=r.metrics
     return dict(status=r.status,mode=r.mode.value,incomplete=r.incomplete,coverage_status=r.coverage_status,
+                observation_outcome=getattr(r,"observation_outcome",None),
+                observation_reasons=getattr(r,"observation_reasons",None),
+                window_supported=getattr(r,"window_supported",None),
                 canonical=r.target_url,confirmed=len(r.confirmed),counts=r.counts,
                 requests=m.http_requests,decoded_bytes=m.downloaded_bytes,ms=m.duration_ms,
                 warnings=list(r.errors),diagnostic_counts=dict(r.diagnostic_counts),reasons=list(result.reasons),brain_saved=result.brain_saved,
@@ -243,5 +248,164 @@ async def main():
     return 2 if args.require_pass and not report['observed_acceptance_passed'] else 0
 
 
+def offline_row(case, day, hours, phase, result):
+    from datetime import timedelta
+    now=datetime.fromisoformat(day["now"])
+    truth={r["url"]:datetime.fromisoformat(r["published_at"]) for r in day["truth"]
+           if now-timedelta(hours=hours)<=datetime.fromisoformat(r["published_at"])<=now}
+    actual=publication_map(result)
+    comparison=compare(truth,actual)
+    return {"site":case["name"],"origin":case["origin"],"checked_at":day["now"],
+            "hours":hours,"phase":phase,"limits":case["limits"],
+            "cache_mode":"conditional" if phase=="learned_cached" and "source_snapshot_hits" in result.report.diagnostic_counts else "disabled",
+            "reference_publications":{k:v.isoformat() for k,v in truth.items()},
+            "confirmed_publications":{k:v.isoformat() for k,v in actual.items()},
+            "false_confirmations":sorted(k for k in actual if truth.get(k)!=actual[k]),
+            **comparison,"measurement":summary(result)}
+
+
+async def run_offline(fixtures, output, catalog=None):
+    """Same immutable response documents and independent UTC truth on each revision."""
+    import hashlib
+    import subprocess
+    import uuid
+    import httpx
+    from fats_news.brain.site_learning import train_site,lookup_plan,replay,unavailable_result
+    import inspect
+    cache_supported="source_cache_path" in inspect.signature(replay).parameters
+    raw=Path(fixtures).read_bytes()
+    corpus=json.loads(raw)
+    if corpus.get("schema")!=1:
+        raise ValueError("Unsupported fixture schema")
+    sha=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
+    rows=[]
+    def transport(day):
+        def handle(req):
+            # No network fallback, even on an unexpected request.
+            key=req.url.raw_path.decode("ascii")
+            if req.url.host!="fixture.example":
+                return httpx.Response(404)
+            item=day["responses"].get(key)
+            if item is None:
+                return httpx.Response(404)
+            headers=item.get("headers",{})
+            if headers.get("etag") and req.headers.get("if-none-match")==headers["etag"]:
+                return httpx.Response(304,headers={"etag":headers["etag"]})
+            return httpx.Response(item.get("status",200),text=item["body"],headers=headers)
+        return httpx.MockTransport(handle)
+    # Isolate all optional config and persistent stores from operator data.
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory(prefix="fast-news-replay-") as temp:
+        base=Path(temp)
+        isolated={k:v for k,v in os.environ.items() if not k.startswith("FAST_NEWS_")}
+        isolated.update(FAST_NEWS_PUBLISHER_CATALOG=str(base/"missing.json"),
+                        FAST_NEWS_DISABLE_METADATA_CACHE="1")
+        with patch.dict(os.environ,isolated,clear=True):
+            for case in corpus["cases"]:
+                directory=base/case["name"];directory.mkdir()
+                training,*heldout=case["days"]
+                path=directory/"study.sqlite3"
+                limits=case["limits"]
+                study=await train_site(case["origin"],(1,24,72),path=path,
+                    now=datetime.fromisoformat(training["now"]),transport=transport(training),
+                    train_limits=limits,replay_limits=limits,accept_provisional=True)
+                for day in heldout:
+                    now=datetime.fromisoformat(day["now"])
+                    for hours in (1,24,72):
+                        result=await NewsEngine(brain=BrainStore(directory/"cold.sqlite3"),
+                            transport=transport(day),**limits).scan(case["origin"],hours=hours,
+                            now=now,force_cold=True,no_learn=True)
+                        rows.append(offline_row(case,day,hours,"unprofiled",result))
+                        plan,_=lookup_plan(case["origin"],hours,path)
+                        if plan:
+                            result,_,_,_=await replay(plan[0],hours,now,requested=case["origin"],
+                                limits=limits,transport=transport(day),article_budget=plan[1].get("article_budget"))
+                        else:
+                            result=unavailable_result(case["origin"],hours,study,now)
+                        rows.append(offline_row(case,day,hours,"learned_uncached",result))
+                        if plan:
+                            kwargs={"source_cache_path":directory/"snapshots.sqlite3"} if cache_supported else {}
+                            # Prime with an identical held-out response, not
+                            # training data; both revisions perform this phase.
+                            await replay(plan[0],hours,now,requested=case["origin"],
+                                limits=limits,transport=transport(day),article_budget=plan[1].get("article_budget"),**kwargs)
+                            result,_,_,_=await replay(plan[0],hours,now,requested=case["origin"],
+                                limits=limits,transport=transport(day),article_budget=plan[1].get("article_budget"),**kwargs)
+                        rows.append(offline_row(case,day,hours,"learned_cached",result))
+    aggregates=[]
+    for h in (1,24,72):
+        for phase in ("unprofiled","learned_uncached","learned_cached"):
+            group=[r for r in rows if r["hours"]==h and r["phase"]==phase]
+            times=[r["measurement"]["ms"] for r in group]
+            aggregates.append({"hours":h,"phase":phase,"rows":len(group),
+                "matched":sum(r["matched"] for r in group),"missing":sum(r["missing"] for r in group),
+                "false_confirmations":sum(len(r["false_confirmations"]) for r in group),
+                "incomplete":sum(r["measurement"]["incomplete"] for r in group),
+                "requests":sum(r["measurement"]["requests"] for r in group),
+                "snapshot_hits":sum(r["measurement"]["diagnostic_counts"].get("source_snapshot_hits",0) for r in group),
+                "decoded_bytes":sum(r["measurement"]["decoded_bytes"] for r in group),
+                "offline_p50_ms":statistics.median(times),
+                "offline_p95_ms":statistics.quantiles(times,n=20,method="inclusive")[18]})
+    report={"run_id":uuid.uuid4().hex,"commit_sha":sha,"fixture_sha256":hashlib.sha256(raw).hexdigest(),
+            "catalog_sha256":hashlib.sha256(Path(catalog).read_bytes()).hexdigest() if catalog else None,
+            "provenance":corpus["provenance"],"network":"MockTransport only","rows":rows,"aggregates":aggregates}
+    # Never overwrite a previous measurement.
+    output=Path(output);output.mkdir(parents=True,exist_ok=True)
+    path=output/(report["run_id"]+".json")
+    write_report(path,report)
+    print(json.dumps({"commit_sha":sha,"run_id":report["run_id"],"aggregates":aggregates},indent=2))
+    return report
+
+
+def replay_gate(base,current):
+    if base["fixture_sha256"]!=current["fixture_sha256"] or base["catalog_sha256"]!=current["catalog_sha256"]:
+        raise ValueError("Different benchmark inputs")
+    def key(r):
+        return r["site"],r["checked_at"],r["hours"],r["phase"]
+    before={key(r):r for r in base["rows"]}
+    after={key(r):r for r in current["rows"]}
+    if before.keys()!=after.keys():
+        raise ValueError("Different replay row sets")
+    def false_pairs(r):
+        return {(u,r['confirmed_publications'][u]) for u in r['false_confirmations']}
+    regressions=[]
+    for k,r in after.items():
+        old=before[k]
+        if (old["limits"]!=r["limits"] or old["reference_publications"]!=r["reference_publications"]
+                or set(r["missing_exact_urls"])-set(old["missing_exact_urls"])
+                or false_pairs(r)-false_pairs(old)):
+            regressions.append(k)
+    warm=[r for r in current["rows"] if r["phase"]=="learned_cached"]
+    uncached=[r for r in current["rows"] if r["phase"]=="learned_uncached"]
+    for r in warm:
+        old=after[(*key(r)[:3],'learned_uncached')]
+        if (set(r['missing_exact_urls'])-set(old['missing_exact_urls']) or false_pairs(r)-false_pairs(old)):
+            regressions.append((*key(r),'cache_vs_uncached'))
+    savings=sum(r["measurement"]["decoded_bytes"] for r in uncached)-sum(r["measurement"]["decoded_bytes"] for r in warm)
+    hits=sum(r["measurement"]["diagnostic_counts"].get("source_snapshot_hits",0) for r in warm)
+    return {"regressions":regressions,"snapshot_hits":hits,"saved_decoded_bytes":savings,
+            "passed":not regressions and (not hits or savings>0)}
+
+
+def offline_main():
+    p=argparse.ArgumentParser(description="Offline replay of saved synthetic HTTP responses")
+    p.add_argument("--offline",action="store_true",required=True)
+    p.add_argument("--fixtures",type=Path,required=True)
+    p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--catalog",type=Path)
+    p.add_argument("--compare-base",type=Path,help="Directory containing a single saved base run")
+    args=p.parse_args()
+    report=asyncio.run(run_offline(args.fixtures,args.output,args.catalog))
+    if args.compare_base:
+        inputs=list(args.compare_base.glob("*.json"))
+        if len(inputs)!=1:
+            raise ValueError("Expected one saved baseline")
+        gate=replay_gate(json.loads(inputs[0].read_text()),report)
+        print(json.dumps({"replay_gate":gate}))
+        return 0 if gate["passed"] and gate["snapshot_hits"]>0 else 2
+    return 0
+
+
 if __name__=='__main__':
-    raise SystemExit(asyncio.run(main()))
+    import sys
+    raise SystemExit(offline_main() if "--offline" in sys.argv else asyncio.run(main()))

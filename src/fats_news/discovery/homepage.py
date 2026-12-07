@@ -100,6 +100,7 @@ class AccessPolicy:
     authorized_source_roots: tuple[str, ...] = ()
     federation_failed: bool = False
     external_source_hints: list[str] = field(default_factory=list)
+    robots_fingerprint: str | None = None
 
     def record_external_hint(self, url: str) -> None:
         # Hints are diagnostics only: never fetch an unapproved origin.
@@ -213,6 +214,9 @@ async def discover_robots(
         )
 
         response = probe.response
+        from hashlib import sha256
+        policy.robots_fingerprint=sha256(
+            f"{response.url}\n{response.status_code}\n".encode()+response.content).hexdigest()
 
         root = probe.canonical_origin
 
@@ -385,12 +389,18 @@ def advertised_wordpress_posts(api_root):
     return parsed._replace(path=path, query=urlencode(route), fragment="").geturl()
 
 
+def explicit_feed_path(url):
+    """Recognize advertised category feeds, never generate endpoint URLs."""
+    path=urlsplit(url).path.lower()
+    return bool(re.match(r"^/(?:rss/feed|rssfeed|atom/feed)/[^/]+(?:/|$)",path))
+
+
 def is_feed_endpoint(element, url):
     path = urlsplit(url).path.lower().rstrip("/")
     tokens = set(re.split(r"[/_.-]+", path))
     media = element.get("type", "").lower().split(";", 1)[0].strip()
     query = parse_qs(urlsplit(url).query)
-    return (media in FEED_TYPES or path.endswith((".rss", ".atom"))
+    return (media in FEED_TYPES or explicit_feed_path(url) or path.endswith((".rss", ".atom"))
             or path.rsplit("/", 1)[-1] == "rss.php"
             or (query.get("feed") in (["rss"], ["rss2"], ["atom"]))
             or (query.get("do") == ["rss"] and path.rsplit("/", 1)[-1] in ("", "index.php"))
@@ -407,10 +417,12 @@ def is_feed_directory(element, url, root):
     # Require a visible publisher link with explicit directory evidence.
     return (leaf in {"rss.html", "feeds.html", "rss-feeds", "feed-directory", "rss-directory"}
             or (leaf in {"rss", "feeds", "feed"}
-                and (path.count("/") > 1 or label in {"rss feeds", "rss directory", "feed directory", "all feeds"})))
+                and (path.count("/") > 1 or label in {"rss", "rss feeds", "rss directory", "feed directory", "all feeds","خدمة rss","خدمة rss للمعلومات"}
+                     or leaf=="rss" and element.tag=="a")))
 
 
-async def discover_feed_directories(client, result, urls):
+async def discover_feed_directories(client, result, urls, *, candidate_limit=32):
+    candidate_limit=min(64,max(1,candidate_limit))
     policy = result.policy
     if len(urls) > 2:
         result.errors.append("Feed directory limit reached; coverage provisional")
@@ -431,8 +443,18 @@ async def discover_feed_directories(client, result, urls):
             document = html.fromstring(response.content, parser=html.HTMLParser(no_network=True, recover=True))
             found = []
             had_explicit_sources = bool([u for u in result.feed_urls if u != url] or result.sitemap_urls)
-            for element in document.xpath("//link[@href] | //a[@href]"):
-                endpoint = normalize_url(element.get("href"), response.url)
+            # A directory can expose a literal feed URL on a control rather
+            # than a clickable anchor. Accept only recognized feed paths
+            # from data attributes; do not execute script or infer IDs.
+            elements=[(e,e.get("href")) for e in document.xpath("//link[@href] | //a[@href]")]
+            for element in document.xpath("//*[@data-url or @data-href or @data-feed or @data-rss or @value]")[:1000]:
+                for attr in ("data-url","data-href","data-feed","data-rss","value"):
+                    raw=element.get(attr)
+                    endpoint=normalize_url(raw,response.url)
+                    if endpoint and explicit_feed_path(endpoint):
+                        elements.append((element,raw))
+            for element,raw in elements:
+                endpoint = normalize_url(raw, response.url)
                 if not endpoint or endpoint in (url, response.url):
                     continue
                 parsed = urlsplit(endpoint)
@@ -450,15 +472,15 @@ async def discover_feed_directories(client, result, urls):
                         found.append(endpoint)
                 else:
                     policy.record_external_hint(endpoint)
-            if len(found) > 32:
+            if len(found) > candidate_limit:
                 result.errors.append(f"Feed directory {url}: candidate cap reached; coverage provisional")
             # Remove confirmed HTML directory itself from structured candidates.
-            result.feed_urls = unique_urls([u for u in result.feed_urls if u != url] + found[:32])
+            result.feed_urls = unique_urls([u for u in result.feed_urls if u != url] + found[:candidate_limit])
             candidates = [u for u in result.candidate_urls if u != url]
             if found and not had_explicit_sources:
                 common = {normalize_url(path, policy.root_url) for path in COMMON_SOURCE_PATHS}
                 candidates = [u for u in candidates if u not in common]
-            result.candidate_urls = unique_urls(candidates + found[:32])
+            result.candidate_urls = unique_urls(candidates + found[:candidate_limit])
         except Exception as exc:
             result.errors.append(f"Feed directory {url}: {type(exc).__name__}: {exc}")
 
@@ -469,6 +491,7 @@ async def discover_homepage(
     *,
     policy: AccessPolicy | None = None,
     allow_origin_change: bool = True,
+    feed_directory_limit: int = 32,
 ) -> HomepageDiscovery:
 
     root = site_root(target_url)
@@ -799,7 +822,7 @@ async def discover_homepage(
             if client.rate_limited(current_root):
                 break
             alternative = await discover_homepage(
-                client, hint_root, allow_origin_change=False,
+                client, hint_root, allow_origin_change=False,feed_directory_limit=feed_directory_limit,
             )
             if (not alternative.policy.allowed
                 or alternative.policy.root_url != hint_root
@@ -818,5 +841,31 @@ async def discover_homepage(
                 continue
             return alternative
 
-    await discover_feed_directories(client, result, directory_urls)
+    # A reviewed category feed returned ten actual article URLs in the
+    # operator's beta log. Treat it only as a same-origin source hint,
+    # never as a complete source or proof of publication dates.
+    reviewed={"https://www.masrawy.com/":(
+        "https://www.masrawy.com/rss/feed/35/%D8%A3%D8%AE%D8%A8%D8%A7%D8%B1%20%D9%85%D8%B5%D8%B1-%D8%B3%D9%8A%D8%A7%D8%B3%D8%A9",)}
+    await discover_feed_directories(client, result, directory_urls,candidate_limit=feed_directory_limit)
+    # Prefer the currently advertised endpoint over the reviewed historical
+    # slug alias for the same category. Use the old endpoint only as a hint
+    # when the live directory did not expose category 35.
+    if not any(re.match(r"^/(?:rss/feed|rssfeed)/35(?:/|$)",urlsplit(u).path,re.I) for u in result.feed_urls):
+        for endpoint in reviewed.get(result.policy.root_url,()):
+            if result.policy.permits(endpoint):
+                result.feed_urls=unique_urls(result.feed_urls+[endpoint])
+                result.candidate_urls=unique_urls(result.candidate_urls+[endpoint])
+    # Reviewed publisher-owned RSS endpoint, not advertised by the current
+    # homepage. A hint only: ordinary robots checks and parsing still apply.
+    # Do not replace working advertised feeds or probe after access denial.
+    if (not result.feed_urls and result.policy.root_url=="https://www.gazeta.ru/"
+            and result.policy.allowed and not client.resource_limited
+            and not client.access_denial_seen and not client.server_failure_seen
+            and not client.access_blocked(result.policy.root_url)
+            and not client.rate_limited(result.policy.root_url)):
+        endpoint="https://www.gazeta.ru/export/rss/first.xml"
+        if result.policy.permits(endpoint):
+            result.feed_urls.append(endpoint)
+            result.candidate_urls=unique_urls(result.candidate_urls+[endpoint])
+            result.errors.append("Using reviewed publisher RSS endpoint; coverage provisional")
     return result

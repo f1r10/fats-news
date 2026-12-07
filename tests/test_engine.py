@@ -623,3 +623,35 @@ async def test_48_hours_after_120_days(tmp_path):
     assert result.report.metrics.http_requests == 4
 
     assert len(result.report.confirmed) == 4
+
+
+@pytest.mark.asyncio
+async def test_no_learn_disables_source_snapshot_revalidation(tmp_path,monkeypatch):
+    from fats_news.discovery.source_snapshot import snapshot_path
+    monkeypatch.delenv("FAST_NEWS_DISABLE_SOURCE_CACHE",raising=False)
+    site=FakeNewsSite();seen=[]
+    async def handler(req):
+        if req.url.path=="/sitemap.xml":
+            seen.append(req.headers.get("if-none-match"))
+            if seen[-1]=='"v1"':
+                return httpx.Response(304,headers={"etag":'"v1"'})
+            response=await site.handler(req)
+            response.headers["etag"]='"v1"'
+            return response
+        return await site.handler(req)
+    brain=BrainStore(tmp_path/"brain.sqlite3")
+    engine=NewsEngine(brain=brain,transport=httpx.MockTransport(handler))
+    await engine.scan(ROOT,now=NOW)
+    primed=await engine.scan(ROOT,now=NOW)
+    assert primed.report.mode==ScanMode.FAST
+    path=snapshot_path(brain.db_path)
+    assert path.is_file()
+    seen.clear()
+    uncached=await engine.scan(ROOT,now=NOW,no_learn=True)
+    assert seen and all(v is None for v in seen)
+    assert uncached.report.diagnostic_counts.get("source_snapshot_hits",0)==0
+    seen.clear()
+    cached=await engine.scan(ROOT,now=NOW)
+    assert '"v1"' in seen
+    assert cached.report.diagnostic_counts["source_snapshot_hits"]==1
+    assert [(a.url,a.published_at) for a in uncached.report.confirmed]==[(a.url,a.published_at) for a in cached.report.confirmed]

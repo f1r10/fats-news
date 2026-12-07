@@ -263,3 +263,80 @@ def test_cli_automatic_routing(monkeypatch, tmp_path, capsys, flags, use_feed):
     assert calls == (['feeds'] if use_feed else ['direct'])
     if use_feed:
         assert result['report']['status'] == 'feed_unavailable' and not result['brain_saved']
+
+
+@pytest.mark.asyncio
+async def test_masrawy_feed_local_clock_end_to_end_with_configured_timezone(monkeypatch):
+    target="https://www.masrawy.com/"
+    feed_url=target+"rss/feed/35/egypt"
+    article_url=target+"news/news_egypt/details/2026/12/6/3090069/story"
+    now=datetime(2026,12,6,20,4,tzinfo=timezone.utc)
+    monkeypatch.setenv("FAST_NEWS_SITE_TIMEZONES",'{"www.masrawy.com":"Africa/Cairo"}')
+    def handler(req):
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        assert str(req.url)==feed_url
+        return httpx.Response(200,text=f"<rss><channel><item><link>{article_url}</link><title>Story</title><pubdate>12/6/2026 9:42:47 PM</pubdate></item></channel></rss>")
+    report=await scan_approved_feeds(target,24,[feed_url],now=now,transport=httpx.MockTransport(handler))
+    assert len(report.confirmed)==1
+    assert report.metrics.http_requests==2
+    assert report.confirmed[0].published_at==datetime(2026,12,6,19,42,47,tzinfo=timezone.utc)
+    assert report.incomplete and report.coverage_status=="unverified"
+
+
+@pytest.mark.asyncio
+async def test_feed_directory_preserves_results_and_stops_on_429():
+    target="https://publisher.test/"
+    calls=[]
+    def handler(req):
+        calls.append(req.url.path)
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if req.url.path=="/":
+            return httpx.Response(200,text='<html><a href="/rss">RSS</a></html>')
+        if req.url.path=="/rss":
+            return httpx.Response(200,text='<html><a href="/rss/feed/1/news">One</a><a href="/rss/feed/2/news">Two</a><a href="/rss/feed/3/news">Three</a></html>')
+        if req.url.path=="/rss/feed/1/news":
+            return httpx.Response(200,text='<rss><channel><item><link>'+target+'news/1</link><title>Story</title><pubDate>Sat, 05 Dec 2026 18:00:00 GMT</pubDate></item></channel></rss>')
+        if req.url.path=="/rss/feed/2/news":
+            return httpx.Response(429,headers={"Retry-After":"120"})
+        pytest.fail("Unexpected request after rate limit: "+str(req.url))
+    report=await scan_approved_feeds(target,24,[],now=NOW,transport=httpx.MockTransport(handler),discover_directory=True)
+    assert report.status=="feed_access_restricted"
+    assert report.incomplete and report.coverage_status=="unverified"
+    assert len(report.confirmed)==1 and report.confirmed[0].url==target+"news/1"
+    assert calls==["/robots.txt","/","/rss","/rss/feed/1/news","/rss/feed/2/news"]
+    assert report.metrics.http_requests==5
+    assert report.authorized_source_roots==[]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed",[True,False])
+async def test_reviewed_gazeta_feed_only_when_robots_permit(allowed):
+    target="https://www.gazeta.ru/"
+    endpoint=target+"export/rss/first.xml"
+    calls=[]
+    def handler(req):
+        calls.append(str(req.url))
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\n"+("Allow: /" if allowed else "Disallow: /export/"))
+        if req.url.path=="/":
+            return httpx.Response(200,text="<html><body>News</body></html>")
+        # Ordinary homepage discovery can probe the standard sitemap URL
+        # to establish canonical origin when no sources are advertised.
+        if req.url.path=="/sitemap.xml":
+            return httpx.Response(404)
+        if str(req.url)==endpoint and allowed:
+            return httpx.Response(200,content=('<?xml version="1.0" encoding="windows-1251"?><rss><channel>'
+                '<item><title>Новости</title><link>http://www.gazeta.ru/news/1.shtml</link>'
+                '<pubDate>Sun, 06 Dec 2026 23:30:18 +0300</pubDate></item></channel></rss>').encode("cp1251"))
+        pytest.fail("Unexpected request: "+str(req.url))
+    report=await scan_approved_feeds(target,24,[],now=datetime(2026,12,6,20,35,tzinfo=timezone.utc),
+        transport=httpx.MockTransport(handler),discover_directory=True)
+    assert len(report.confirmed)==int(allowed)
+    assert (endpoint in calls)==allowed
+    assert report.incomplete and report.coverage_status=="unverified"
+    if allowed:
+        assert report.confirmed[0].published_at==datetime(2026,12,6,20,30,18,tzinfo=timezone.utc)
+    else:
+        assert any("No permitted" in warning for warning in report.errors)

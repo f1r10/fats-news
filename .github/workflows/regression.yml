@@ -13,7 +13,22 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --locked --group dev
       - run: uv run --locked python -m compileall -q src tools
       - run: uv run --locked pytest -q
+      - run: uv run --locked pytest -q -s tests/test_source_scheduling.py tests/test_source_snapshot.py tests/test_offline_replay.py tests/test_observation_outcomes.py
+      - name: Replay same fixtures on audited base and current revision
+        run: |
+          ROOT="$PWD"
+          git worktree add --detach "$RUNNER_TEMP/replay-base" 4a0e92c148deac318d2a5be24b5fb2c97b273525
+          (cd "$RUNNER_TEMP/replay-base" && uv sync --locked --group dev && PYTHONPATH="$PWD/src" uv run --locked python "$ROOT/tools/acceptance_live.py" --offline --fixtures "$ROOT/tests/fixtures/replay/synthetic-v1.json" --output "$ROOT/replay-results/base")
+          uv run --locked python tools/acceptance_live.py --offline --fixtures tests/fixtures/replay/synthetic-v1.json --output replay-results/current --compare-base replay-results/base
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: offline-replay
+          path: replay-results/
+      - run: uv build

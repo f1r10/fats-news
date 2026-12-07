@@ -157,6 +157,7 @@ class SourceObservation:
     http_status: int | None = None
 
     error: str | None = None
+    snapshot_revalidated: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -219,6 +220,7 @@ class SourceDiscovery:
     # Final report only, set by guarded SITE-LEARN corroboration.
     # Per-source evidence remains untouched.
     publication_resolved_articles: list[Article] | None = None
+    split_inventory_used: bool = False
 
 
 async def fetch_source(
@@ -245,10 +247,15 @@ async def fetch_source(
         html_budget = 0
 
     try:
+        cache=client.source_snapshot_cache
+        scope=cache.scope(policy,url) if cache is not None else None
+        saved=cache.lookup(scope,url,checked_at) if scope else None
+        options={"conditional_headers":saved.headers} if saved is not None else {}
 
         response = await client.get(
             url,
             url_guard=guard,
+            **options,
             secure_source_redirect=(urlsplit(url).scheme == "https" and (
                 "sitemap" in urlsplit(url).path.lower()
                 or urlsplit(url).path.lower().endswith((".xml", ".xml.gz", ".rss", ".atom"))
@@ -264,12 +271,13 @@ async def fetch_source(
             response.content
         )
 
-        if response.status_code != 200:
-
-            observation.error = (
-                f"HTTP {response.status_code}"
-            )
-
+        reused=(response.status_code==304 and saved is not None
+                and response.url==url and cache.compatible_304(saved,response))
+        if response.status_code != 200 and not reused:
+            if scope:
+                cache.invalidate(scope,url,checked_at)
+            observation.error = ("HTTP 304 without compatible source snapshot"
+                                 if response.status_code==304 else f"HTTP {response.status_code}")
             return SourceFetch(observation)
 
         parsing_started = time.perf_counter()
@@ -277,13 +285,24 @@ async def fetch_source(
         try:
 
             try:
-                document = registry.parse(
-                    response.content,
-                    response.url,
-                    extra_limit=client.decoded_document_budget(),
-                    account=client.account_decoded_document,
-                    allow_custom_json=policy.in_scope(response.url),
-                )
+                if reused:
+                    document=saved.document
+                    observation.snapshot_revalidated=True
+                    cache.hits+=1
+                else:
+                    # Invalidate the previous representation before parsing a
+                    # fresh response; a malformed 200 must not retain it.
+                    if scope:
+                        cache.invalidate(scope,url,checked_at)
+                    document = registry.parse(
+                        response.content,
+                        response.url,
+                        extra_limit=client.decoded_document_budget(),
+                        account=client.account_decoded_document,
+                        allow_custom_json=policy.in_scope(response.url),
+                    )
+                    if scope and response.url==url:
+                        cache.store(scope,url,checked_at,response,document)
 
             except UnsupportedDocument:
 
@@ -347,7 +366,8 @@ async def fetch_source(
                 observation.parsing_duration_ms
             )
 
-        client.metrics.parsed_documents += 1
+        if not reused:
+            client.metrics.parsed_documents += 1
 
         warnings = []
         pagination_incomplete = False
@@ -765,6 +785,51 @@ def is_wordpress_archive(url):
     ))
 
 
+async def completed_batch(fetch, urls, *, completion_order):
+    if not completion_order:
+        for item in await asyncio.gather(*(fetch(url) for url in urls)):
+            yield item
+        return
+    tasks=[asyncio.create_task(fetch(url)) for url in urls]
+    try:
+        for task in asyncio.as_completed(tasks):
+            yield await task
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
+
+
+def independent_inventory_lanes(initial_urls,profile,policy,client,max_sources,workers,expand_inventory_urls):
+    """Narrow experiment: known publication roots plus one non-expanding index.
+
+    A learned URL sitemap, unclassified root, rolling index, external feed or
+    HTML extraction cohort is not eligible. No URL-name-only classification.
+    """
+    from fats_news.brain.models import PlanRole
+    if (profile is None or workers<2 or expand_inventory_urls
+            or policy.authorized_source_roots or max_sources<len(initial_urls)+2
+            or client.max_source_documents-client.source_documents<len(initial_urls)+2
+            or client.max_requests-client.metrics.http_requests<len(initial_urls)+2):
+        return None
+    known={p.url:p for p in profile.sources}
+    live=[];inventory=[]
+    for url in dict.fromkeys(initial_urls):
+        p=known.get(url)
+        if p is None or not policy.permits(url):
+            return None
+        if p.kind==SourceKind.SITEMAP_INDEX and p.role==PlanRole.INVENTORY:
+            inventory.append(url)
+        elif p.kind in (SourceKind.RSS,SourceKind.ATOM,SourceKind.NEWS_SITEMAP) and p.role==PlanRole.PRIMARY:
+            live.append(url)
+        else:
+            return None
+    if not live or len(inventory)!=1:
+        return None
+    return live,inventory
+
+
 async def discover_sources(
     client: HTTPClient,
     initial_urls: list[str],
@@ -784,6 +849,11 @@ async def discover_sources(
     reserve_recovery: bool = False,
     reuse_known_dates: bool = False,
     known_articles=(),
+    verify_structured_unknown: bool = False,
+    split_inventory: bool = False,
+    completion_order: bool = False,
+    inventory_lane: bool = False,
+    archive_request_reserve: int = 0,
 ) -> SourceDiscovery:
 
     if hours <= 0:
@@ -804,6 +874,36 @@ async def discover_sources(
         raise ValueError("Scan timestamp must be timezone-aware")
 
     checked_at = checked_at.astimezone(timezone.utc)
+
+    if (split_inventory and not follow_indexes and not html_listing_urls
+            and not prefer_wordpress and not known_articles):
+        lanes=independent_inventory_lanes(initial_urls,html_profile,policy,client,
+            max_sources,workers,expand_inventory_urls)
+        if lanes is not None:
+            live,inventory=lanes
+            # Preserve one inventory document slot, with the remaining
+            # bounded source slots available to live roots and pagination.
+            available=min(max_sources,client.max_source_documents-client.source_documents)
+            # Reserve live request headroom without increasing the shared
+            # global/per-host concurrency or the hard scan budget.
+            reserve=min(max(2,len(live)*2),max(1,client.max_requests//3))
+            common=dict(hours=hours,now=checked_at,follow_indexes=False,
+                        html_profile=html_profile,reuse_known_dates=reuse_known_dates,
+                        completion_order=True,verify_structured_unknown=verify_structured_unknown)
+            from fats_news.engine import combine_discoveries
+            # TaskGroup guarantees no orphan request tasks on cancellation.
+            async with asyncio.TaskGroup() as group:
+                fast=group.create_task(discover_sources(client,live,policy,
+                    max_sources=available-len(inventory),workers=workers-1,**common))
+                slow=group.create_task(discover_sources(client,inventory,policy,
+                    max_sources=len(inventory),workers=1,inventory_lane=True,
+                    archive_request_reserve=reserve,**common))
+            result=combine_discoveries(fast.result(),slow.result())
+            result.split_inventory_used=True
+            if any(o.success and o.kind!=SourceKind.SITEMAP_INDEX for o in slow.result().observations):
+                result.truncated=True
+                result.errors.append("Learned inventory changed kind; experimental lane requires revalidation")
+            return result
 
     registry = ParserRegistry()
 
@@ -1320,9 +1420,9 @@ async def discover_sources(
 
         async def fetch_scheduled(url):
             part = archive_partition(url)
-            discretionary = (prefer_wordpress and follow_indexes and not depths.get(url, 0)
+            discretionary = inventory_lane or (prefer_wordpress and follow_indexes and not depths.get(url, 0)
                              and part is not None and part[2] <= checked_at - timedelta(hours=hours, days=2))
-            with client.discretionary_archive(discretionary):
+            with client.discretionary_archive(discretionary,reserve_requests=archive_request_reserve if inventory_lane else 0):
                 return await fetch_source(
                     client,
                     registry,
@@ -1340,9 +1440,7 @@ async def discover_sources(
                     early_page_budget=2 if url in early_html and len(early_html) > 1 else None,
                 )
 
-        fetched = await asyncio.gather(*(fetch_scheduled(url) for url in batch))
-
-        for item in fetched:
+        async for item in completed_batch(fetch_scheduled,batch,completion_order=completion_order):
 
             observation = item.observation
 
@@ -1421,7 +1519,7 @@ async def discover_sources(
                 document.articles
             )
 
-            if (reserve_recovery and prefer_wordpress and follow_indexes) or not follow_indexes:
+            if verify_structured_unknown or (reserve_recovery and prefer_wordpress and follow_indexes) or not follow_indexes:
                 # A news sitemap or feed explicitly advertises articles.
                 # Ordinary maps qualify only as live scheduling candidates,
                 # never as evidence of publication time.
@@ -1440,7 +1538,7 @@ async def discover_sources(
                     or recent_query or (part is not None and part[1] <= checked_at and part[2] > window_start))
                 structured = document.kind in {SourceKind.NEWS_SITEMAP, SourceKind.RSS, SourceKind.ATOM, SourceKind.JSON_API}
                 if ((structured and any(a.published_at is None for a in document.articles))
-                        or (document.kind == SourceKind.URL_SITEMAP and live_map and document.links)):
+                        or (not verify_structured_unknown and document.kind == SourceKind.URL_SITEMAP and live_map and document.links)):
                     from dataclasses import replace
                     # Feed pagination/navigation URLs must not become
                     # article candidates. Ordinary sitemap links are allowed.
@@ -1620,11 +1718,12 @@ async def discover_sources(
     if deferred_sampled:
         result.errors.append(f"Deferred {len(deferred_sampled)} sampled undated sitemap siblings; coverage is provisional")
     if deferred_temporal:
-        result.errors.append(f"Deferred {len(deferred_temporal)} older temporal sibling sources; coverage is provisional")
+        result.errors.append(f"Deferred {len(deferred_temporal)} older temporal sibling sources (not checked); coverage is provisional")
     if deferred_unhealthy:
         result.errors.append(f"Deferred {len(deferred_unhealthy)} sources in repeatedly invalid XML families; coverage is provisional")
     if deferred_costly:
-        result.errors.append(f"Deferred {len(deferred_costly)} expensive ordinary sitemap siblings before shared byte exhaustion; coverage is provisional")
+        label="expensive inventory source(s)" if inventory_lane else "expensive ordinary sitemap siblings"
+        result.errors.append(f"Deferred {len(deferred_costly)} {label} before shared resource exhaustion; sources not checked; coverage is provisional")
 
     if deferred_archives:
 

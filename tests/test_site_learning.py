@@ -857,3 +857,66 @@ def test_conflict_diagnostics_preserves_signed_subsecond_offsets():
     result=conflict_diagnostics(SourceDiscovery(articles=merge_articles(rows)),24,NOW)
     assert result["timestamp_difference_microseconds"]=={"123000":1}
     assert result["field_pair_offsets"]==[{"from":"jsonld:datePublished","to":"pubDate","difference_microseconds":-123000,"articles":1}]
+
+
+def test_unlearned_fallback_never_retries_access_or_resource_stops():
+    from fats_news.brain.site_learning import safe_unlearned_fallback
+    assert safe_unlearned_fallback({"restricted":False,"windows":[{"hours":24,"status":"no_verified_recent_source"}]},24)
+    for status in ("previous_stage_stopped","learned_resource_limit","learned_access_restricted","learned_source_policy_changed"):
+        assert not safe_unlearned_fallback({"restricted":False,"windows":[{"hours":24,"status":status}]},24)
+    assert not safe_unlearned_fallback({"restricted":True,"windows":[{"hours":24,"status":"no_verified_recent_source"}]},24)
+
+
+@pytest.mark.asyncio
+async def test_deep_learning_verifies_undated_feed_items_before_html(tmp_path,monkeypatch):
+    from fats_news.brain.site_learning import explore,confirmed_map
+    monkeypatch.setenv("FAST_NEWS_PUBLISHER_CATALOG",str(tmp_path/"missing.json"))
+    calls=[]
+    def handler(req):
+        url=str(req.url)
+        calls.append(url)
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if url==ROOT:
+            return httpx.Response(200,text='<html><head><link rel="alternate" type="application/rss+xml" href="/rss.xml"></head></html>')
+        if url==FEED:
+            return httpx.Response(200,text='<rss><channel><item><title>Undated story</title><link>'+ROOT+'news/recent</link></item></channel></rss>')
+        if url==ROOT+"news/recent":
+            return httpx.Response(200,text='<html><head><meta property="article:published_time" content="2026-12-06T16:30:00Z"></head><h1>Undated story</h1></html>')
+        return httpx.Response(404)
+    result,_,_,_,_,restricted=await explore(ROOT,24,NOW,deep=True,transport=httpx.MockTransport(handler))
+    assert not restricted
+    assert ROOT+"news/recent" in confirmed_map(result,24,NOW)
+    assert calls.count(ROOT+"news/recent")==1
+
+
+def test_date_diagnostics_keeps_raw_clock_without_article_url():
+    from fats_news.brain.site_learning import date_diagnostics
+    from fats_news.discovery.sources import SourceDiscovery,SourceObservation
+    from fats_news.core.models import Article,SourceKind
+    article=Article(ROOT+"news/private-example",metadata={"publication_raw":"Sun, 06 Dec 2026 14:47:00","publication_field":"pubDate"})
+    result=date_diagnostics(SourceDiscovery(source_articles={FEED:[article]},observations=[SourceObservation(url=FEED,kind=SourceKind.RSS)]))
+    assert result==[{"source":FEED,"undated":1,"fields":{"pubDate":1},"raw_date_examples":["Sun, 06 Dec 2026 14:47:00"]}]
+
+
+@pytest.mark.asyncio
+async def test_restricted_learning_exports_observed_results_without_activating_or_persisting_urls(tmp_path,monkeypatch):
+    import sqlite3
+    from fats_news.brain import site_learning as sl
+    from fats_news.discovery.sources import SourceDiscovery
+    from fats_news.core.models import Article,ScanMetrics
+    from datetime import timedelta
+    url=ROOT+"news/already-observed"
+    async def explore(*args,**kwargs):
+        return SourceDiscovery(articles=[Article(url,published_at=NOW-timedelta(minutes=10))],
+            errors=["HTTP 429"],truncated=True),ScanMetrics(),ROOT,None,None,True
+    monkeypatch.setattr(sl,"explore",explore)
+    path=tmp_path/"study.sqlite3"
+    output=await sl.train_site(ROOT,(24,),now=NOW,path=path,accept_provisional=True,include_results=True)
+    assert output["restricted"] and not output["windows"][0]["activated"]
+    assert output["windows"][0]["reference_count"]==1
+    assert output["reference_results"][0]["url"]==url
+    assert sl.lookup_plan(ROOT,24,path)[0] is None
+    assert sl.lookup_partial_plan(ROOT,24,path) is None
+    with sqlite3.connect(path) as db:
+        assert url not in "\n".join(db.iterdump())

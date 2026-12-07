@@ -178,3 +178,18 @@ def test_invalid_nonstandard_timestamp():
     assert local_timestamp(
         "2026-12-04 : 29:75:00"
     ) is None
+
+
+def test_arabic_named_month_and_naive_rfc_are_local_clocks(monkeypatch):
+    from fats_news.parsers.html_publication import local_timestamp,resolve_publication
+    from datetime import datetime,timezone
+    assert local_timestamp("02:47 م الأحد 06 ديسمبر 2026")==datetime(2026,12,6,14,47)
+    assert local_timestamp("Sun, 06 Dec 2026 14:47:00")==datetime(2026,12,6,14,47)
+    monkeypatch.delenv("FAST_NEWS_SITE_TIMEZONES",raising=False)
+    assert resolve_publication("02:47 م الأحد 06 ديسمبر 2026",ROOT) is None
+    assert resolve_publication("Sun, 06 Dec 2026 14:47:00",ROOT) is None
+    monkeypatch.setenv("FAST_NEWS_SITE_TIMEZONES",'{"example.com":"Africa/Cairo"}')
+    expected=datetime(2026,12,6,12,47,tzinfo=timezone.utc)
+    assert resolve_publication("02:47 م الأحد 06 ديسمبر 2026",ROOT)==expected
+    assert resolve_publication("Sun, 06 Dec 2026 14:47:00",ROOT)==expected
+    assert local_timestamp("02:47 م الأحد 31 فبراير 2026") is None

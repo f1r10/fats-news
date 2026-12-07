@@ -3,6 +3,7 @@ import os
 import re
 
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 from persiantools.jdatetime import JalaliDate
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -24,6 +25,13 @@ MONTHS = dict(zip(
     "сентября октября ноября декабря".split(),
     range(1, 13),
 ))
+
+
+ARABIC_MONTHS = dict(zip(
+    "يناير فبراير مارس أبريل مايو يونيو يوليو أغسطس سبتمبر أكتوبر نوفمبر ديسمبر".split(),
+    range(1,13),
+))
+ARABIC_MONTHS.update({"ابريل":4,"اغسطس":8,"اكتوبر":10})
 
 
 def local_timestamp(value, *, calendar=None):
@@ -101,6 +109,32 @@ def local_timestamp(value, *, calendar=None):
     if display is not None and display.tzinfo is None:
         return display
 
+    # Observed public Masrawy article display: 02:47 م الأحد 06 ديسمبر 2026.
+    # The local clock is parsed independently of timezone authorization.
+    named_arabic = re.fullmatch(
+        r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([صم])\s+"
+        r"(?:(?:السبت|الأحد|الاحد|الاثنين|الإثنين|الثلاثاء|الأربعاء|الاربعاء|الخميس|الجمعة)\s+)?"
+        r"(\d{1,2})\s+([^\s]+)\s+(20\d{2})",value)
+    if named_arabic:
+        hour,minute,second,marker,day,month,year=named_arabic.groups()
+        if month in ARABIC_MONTHS and 1<=int(hour)<=12:
+            try:
+                return datetime(int(year),ARABIC_MONTHS[month],int(day),
+                    int(hour)%12+(12 if marker=="م" else 0),int(minute),int(second or 0))
+            except ValueError:
+                return None
+    # An RFC-style feed may omit the offset. Parse the clock only;
+    # resolve_publication still requires explicit publisher configuration.
+    if re.fullmatch(r"(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?\s+)?\d{1,2}\s+"
+                    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
+                    r"(?:19|20)\d{2}\s+\d{2}:\d{2}(?::\d{2})?",value,re.I):
+        try:
+            parsed=parsedate_to_datetime(value)
+            if parsed.tzinfo is None:
+                return parsed
+        except (ValueError,TypeError,OverflowError):
+            pass
+
     numeric = re.fullmatch(
         r"(\d{4})[./-](\d{1,2})[./-](\d{1,2})"
         r"[, ]+\s*(\d{1,2}):(\d{2})",
@@ -133,6 +167,32 @@ def local_timestamp(value, *, calendar=None):
     return None
 
 
+def reviewed_masrawy_clock(value, url):
+    """Observed Masrawy RSS clock: M/D/YYYY h:mm:ss AM/PM.
+
+    Do not generalize ambiguous numeric date order to other publishers.
+    The advertised article path must corroborate the calendar day;
+    it never supplies a publication timestamp by itself.
+    """
+    if not isinstance(value,str) or len(value)>160:
+        return None
+    parsed=urlsplit(url)
+    if parsed.hostname not in {"masrawy.com","www.masrawy.com"} or parsed.username or parsed.password:
+        return None
+    raw=re.fullmatch(r"(\d{1,2})/(\d{1,2})/(20\d{2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+(AM|PM)",
+        " ".join(value.split()),re.I)
+    path=re.search(r"/details/(20\d{2})/(\d{1,2})/(\d{1,2})/\d+/",parsed.path)
+    if not raw or not path:
+        return None
+    month,day,year,hour,minute,second=map(int,raw.groups()[:6])
+    if (year,month,day)!=tuple(map(int,path.groups())) or not 1<=hour<=12:
+        return None
+    try:
+        return datetime(year,month,day,hour%12+(12 if raw[7].upper()=="PM" else 0),minute,second)
+    except ValueError:
+        return None
+
+
 def resolve_publication(value, url):
 
     explicit = parse_publication_date(value)
@@ -146,6 +206,9 @@ def resolve_publication(value, url):
         value,
         calendar=calendar,
     )
+
+    if local is None and calendar in (None,"gregorian"):
+        local=reviewed_masrawy_clock(value,url)
 
     if local is None or not zone_name:
         return None
