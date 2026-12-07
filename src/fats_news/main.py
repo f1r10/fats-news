@@ -407,8 +407,17 @@ def main():
         result.reasons.append("trained_window:"+str(profile.learned_window_hours))
         result.reasons.append("training_status:"+proof["status"])
     elif study:
-        from fats_news.brain.site_learning import safe_unlearned_fallback
-        if not args.learned_only and safe_unlearned_fallback(study,args.hours):
+        from fats_news.brain.site_learning import safe_unlearned_fallback, learned_browser_root
+        browser_root=learned_browser_root(args.url,args.hours,study) if automatic else None
+        if browser_root:
+            from fats_news.discovery.browser_recovery import render_page
+            from fats_news.discovery.automatic_recovery import browser_report
+            from datetime import datetime, timezone
+            now=datetime.now(timezone.utc)
+            browser=asyncio.run(render_page(browser_root,args.hours,now=now,verify_candidates=8,**limits))
+            result=EngineResult(browser_report(browser,browser_root,args.hours,now),
+                ExecutionPlan(mode=ScanMode.BROWSER),reasons=["learned_browser_required","coverage_unverified"])
+        elif not args.learned_only and safe_unlearned_fallback(study,args.hours):
             # One bounded ordinary engine attempt, not a full deep study or
             # automatic browser cascade. Preserve the SITE-LEARN database.
             caps=dict(max_requests=80,max_total_bytes=32*1024*1024,max_elapsed_seconds=20,max_source_documents=40)

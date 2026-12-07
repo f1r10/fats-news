@@ -620,6 +620,59 @@ def trace(discovery):
             for o in discovery.observations]
 
 
+async def browser_learning_probe(client, policy, discovery, hours, now, *, renderer=None):
+    """Observe permitted JS sources once, then test public endpoints by HTTP.
+
+    The browser shares the training request/time/byte budget and pacing.
+    Render-only results are reference evidence, not an active HTTP plan.
+    """
+    from functools import partial
+    from fats_news.discovery.browser_recovery import render_page
+    from fats_news.discovery.automatic_recovery import browser_report
+    from importlib.util import find_spec
+
+    root = policy.root_url
+    if (not root.startswith("https://") or not policy.permits(root)
+            or blocked(client, policy) or client.resource_limited
+            or (renderer is None and find_spec("playwright") is None)):
+        return discovery
+    budget = dict(max_requests=client.max_requests-client.metrics.http_requests,
+        max_total_bytes=client.max_total_bytes-client.metrics.downloaded_bytes,
+        max_elapsed_seconds=client.deadline-time.monotonic(),
+        max_source_documents=client.max_source_documents-client.source_documents)
+    if min(budget.values()) <= 0 or budget["max_requests"] < 3:
+        return discovery
+    out = await render_page(root, hours, now=now, verify_candidates=8,
+        renderer=renderer, client_factory=partial(SiteLearningClient,pacing=client.pacing),
+        **budget)
+    report = browser_report(out, root, hours, now)
+    for key, value in asdict(report.metrics).items():
+        if key != "duration_ms":
+            setattr(client.metrics,key,getattr(client.metrics,key)+value)
+    client.source_documents += report.metrics.parsed_documents
+    discovery.browser_status = out["status"]
+    discovery.errors.extend(report.errors)
+    discovery.truncated = True
+    if not report.confirmed:
+        return discovery
+    # Reject credential-like query parameters and unstable cursors. A captured
+    # public endpoint still needs a separate ordinary policy-checked request.
+    roots = [u for u in out.get("structured_sources",())
+        if policy.in_scope(u) and policy.permits(u) and stable_root(u)
+        and u not in discovery.executed_urls
+        and not any(re.search(r"token|secret|password|auth|api.?key|session|signature",k,re.I)
+                    for k,_ in parse_qsl(urlsplit(u).query))]
+    if roots and not blocked(client,policy) and not client.resource_limited:
+        probe = await discover_sources(client,roots[:4],policy,hours=hours,now=now,
+            max_sources=min(4,len(roots)),follow_indexes=False,reuse_known_dates=True)
+        discovery = combine_discoveries(discovery,probe)
+    discovery.browser_status = out["status"]
+    discovery.browser_only = not bool(confirmed_map(discovery,hours,now))
+    discovery.articles.extend(report.articles)
+    discovery.truncated = True
+    return discovery
+
+
 @isolated_publication_scan
 async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prior_sources=(),deep=False,cache_path=None):
     """Dedicated profiler: evaluate cheap structured sources before costly HTML.
@@ -691,11 +744,16 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
                     reuse_known_dates=True,known_articles=first.articles)
             result=combine_discoveries(first,second)
             result.errors=list(dict.fromkeys(warnings+result.errors))
+        if (deep and transport is None and not confirmed_map(result,hours,now)
+                and os.getenv("FAST_NEWS_DISABLE_BROWSER_LEARNING")!="1"):
+            result=await browser_learning_probe(client,policy,result,hours,now)
         result=normalize_discovery(result,now=now,hours=hours)
-        if not blocked(client,policy) and not client.resource_limited:
+        if not blocked(client,policy) and not client.resource_limited and result.browser_status not in (
+                "browser_access_restricted","browser_policy_blocked","browser_resource_limit"):
             from fats_news.brain.models import SiteProfile
             await corroborate(result,client,policy,SiteProfile(root),hours,now,deep=deep)
-        restricted = blocked(client,policy) or (not policy.permits(root) and not result.observations)
+        restricted = (blocked(client,policy) or (not policy.permits(root) and not result.observations)
+                      or result.browser_status in ('browser_access_restricted','browser_policy_blocked','browser_resource_limit'))
         result.truncated |= client.resource_limited or restricted
         if client.metadata_cache is not None and not restricted and not client.resource_limited:
             client.metadata_cache.flush()
@@ -899,6 +957,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
               "learning_mode":"deep" if deep else "standard",
               "reference_metrics":asdict(metrics),"reference_incomplete":bool(reference.truncated or reference.errors),
               "restricted":restricted,"windows":[],"source_observations":len(reference.observations),
+              "browser_status":reference.browser_status,
               "reference_warnings":reference.errors[:20],
               "remembered_source_count":len(remembered),
               "source_memory":[{"url":o.url,"kind":o.kind.value,"success":o.success,
@@ -922,6 +981,9 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
         if stop:
             proof["status"]="previous_stage_stopped"
             proof["stop_cause"]=stop_cause
+            continue
+        if reference.browser_only and proof["reference_count"] and accept_provisional:
+            proof.update(status="browser_required",partial=True,coverage="unverified")
             continue
         profile=choose_profile(root,reference,hours,now,metrics,zone,calendar)
         profile=learn_url_patterns(profile,[a for a in result_articles(reference,hours,now) if a.date_status.value=="CONFIRMED"])
@@ -1177,6 +1239,17 @@ def safe_unlearned_fallback(study,hours):
     return bool(rows) and all(w.get("activated") or w.get("status") in eligible for w in rows)
 
 
+def learned_browser_root(target,hours,study):
+    """A stored render-only observation is not a validated HTTP plan."""
+    if not study or study.get("restricted") or study.get("browser_status")!="browser_results":
+        return None
+    root=study.get("canonical_origin")
+    if not root or not canonical_redirect_allowed(target_origin(target),root):
+        return None
+    return root if any(w.get("status")=="browser_required" and w.get("hours",0)>=hours
+                       for w in study.get("windows",())) else None
+
+
 def unavailable_result(target,hours,study,now=None):
     report=DiscoveryReport(target_origin(target),clock(now),hours,mode=ScanMode.RECOVERY,
         status="site_learning_required",incomplete=True,
@@ -1243,7 +1316,7 @@ async def batch_sites(targets,windows,*,workers=3,refresh=False,path=None,deep=F
 def compact_batch(evidence):
     return {**{k:v for k,v in evidence.items() if k!="results"},
         "results":[{"origin":r["origin"],**({"error":r["error"]} if "error" in r else {}),
-            **{k:r[k] for k in ("restricted","reference_warnings","source_failures","failure_status_counts","date_diagnostics") if k in r},
+            **{k:r[k] for k in ("restricted","reference_warnings","source_failures","failure_status_counts","date_diagnostics","browser_status") if k in r},
             "windows":[{k:v for k,v in w.items() if k in {
                 "hours","status","healthy","activated","partial","partial_saved","confirmed",
                 "reference_count","replay_count","observed_recall","date_conflicts",
@@ -1303,6 +1376,6 @@ def main(argv=None):
             return 0 if all(w["healthy"] for w in evidence["windows"]) else 2
         evidence=asyncio.run(train_site(args.site,windows,accept_provisional=args.accept_provisional,deep=args.deep,cache_path=cache_path,include_results=args.include_results))
         print(json.dumps(evidence,indent=2,ensure_ascii=False,default=str))
-        return 0 if any(w["activated"] or w.get("partial_saved") for w in evidence["windows"]) else 2
+        return 0 if any(w["activated"] or w.get("partial_saved") or w.get("status")=="browser_required" for w in evidence["windows"]) else 2
     except (ValueError,OSError,sqlite3.Error) as exc:
         p.error(str(exc))

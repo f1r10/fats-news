@@ -90,7 +90,7 @@ def result(target, hours, now, status, metrics, articles=(), candidates=(), warn
 async def render_page(target, hours, *, headed=False, transport=None, renderer=None,
                       now=None, max_requests=MAX_REQUESTS, max_total_bytes=MAX_TOTAL_BYTES,
                       max_elapsed_seconds=MAX_SECONDS, max_source_documents=MAX_REQUESTS,
-                      verify_candidates=0):
+                      verify_candidates=0, client_factory=HTTPClient):
     target = target_url(target)
     if not 1 <= hours <= 720:
         raise ValueError('Hours must be 1–720')
@@ -104,11 +104,11 @@ async def render_page(target, hours, *, headed=False, transport=None, renderer=N
     metrics = ScanMetrics()
     start = time.monotonic()
     warnings = []
-    articles, candidates = [], []
+    articles, candidates, structured_sources = [], [], []
     status = 'browser_unavailable'
     try:
         async with asyncio.timeout(max_elapsed_seconds):
-            async with HTTPClient(metrics=metrics, retries=0, transport=transport,
+            async with client_factory(metrics=metrics, retries=0, transport=transport,
                                   max_requests=max_requests, max_response_bytes=min(MAX_BODY, max_total_bytes),
                                   max_total_bytes=max_total_bytes, max_elapsed_seconds=max_elapsed_seconds,
                                   per_host_concurrency=2) as client:
@@ -140,6 +140,9 @@ async def render_page(target, hours, *, headed=False, transport=None, renderer=N
                                 except (UnsupportedDocument, ValueError, RecursionError):
                                     continue
                                 articles.extend(replace(a, discovery_method='browser_structured_response') for a in parsed.articles)
+                                if parsed.articles and any(a.date_status == DateStatus.CONFIRMED
+                                        for a in classify_articles(merge_articles(parsed.articles), hours=hours, now=now)):
+                                    structured_sources.append(source)
                             if body and metrics.parsed_documents < max_source_documents:
                                 metrics.parsed_documents += 1
                                 articles.extend(replace(a, discovery_method='browser_rendered_listing') for a in parse_listing_html(body, target))
@@ -178,6 +181,7 @@ async def render_page(target, hours, *, headed=False, transport=None, renderer=N
         articles, candidates = [], []
     metrics.duration_ms = (time.monotonic() - start) * 1000
     out = result(target, hours, now, status, metrics, articles, candidates, warnings)
+    out['structured_sources'] = list(dict.fromkeys(structured_sources))[:4] if status == 'browser_results' else []
     if out['status'] == 'browser_results' and not out['counts']['CONFIRMED']:
         out['status'] = 'browser_no_confirmed'
     return out

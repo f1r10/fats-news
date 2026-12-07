@@ -958,3 +958,31 @@ async def test_learning_pacing_serializes_www_and_apex_across_clients():
                                  first.get(ROOT+"c"))
     assert peak == 1 and len(starts) == 3
     assert all(b-a >= .01 for a,b in zip(starts,starts[1:]))
+
+
+def test_learned_browser_route_never_overrides_restriction_or_window():
+    from fats_news.brain.site_learning import learned_browser_root
+    study={"canonical_origin":ROOT,"browser_status":"browser_results","restricted":False,
+           "windows":[{"hours":24,"status":"browser_required"}]}
+    assert learned_browser_root(ROOT,24,study)==ROOT
+    assert learned_browser_root(ROOT,72,study) is None
+    assert learned_browser_root(ROOT,24,{**study,"restricted":True}) is None
+    assert learned_browser_root("https://different.example.com/",24,study) is None
+
+
+@pytest.mark.asyncio
+async def test_browser_only_observation_saves_no_http_plan(tmp_path,monkeypatch):
+    from fats_news.brain import site_learning as sl
+    from fats_news.core.models import Article, ScanMetrics
+    from fats_news.discovery.sources import SourceDiscovery
+    from datetime import timedelta
+    async def explore(*a,**kw):
+        return SourceDiscovery(articles=[Article(ROOT+"news/rendered",published_at=NOW-timedelta(minutes=10))],
+            browser_status="browser_results",browser_only=True,truncated=True),ScanMetrics(),ROOT,None,None,False
+    monkeypatch.setattr(sl,"explore",explore)
+    path=tmp_path/"study.sqlite3"
+    study=await sl.train_site(ROOT,(24,),path=path,now=NOW,accept_provisional=True)
+    assert study["windows"][0]["status"]=="browser_required"
+    assert sl.learned_browser_root(ROOT,24,study)==ROOT
+    assert sl.lookup_plan(ROOT,24,path)[0] is None
+    assert sl.lookup_partial_plan(ROOT,24,path) is None

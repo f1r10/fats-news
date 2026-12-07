@@ -221,6 +221,8 @@ class SourceDiscovery:
     # Per-source evidence remains untouched.
     publication_resolved_articles: list[Article] | None = None
     split_inventory_used: bool = False
+    browser_status: str | None = None
+    browser_only: bool = False
 
 
 async def fetch_source(
