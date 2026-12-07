@@ -63,6 +63,8 @@ def is_candidate(url, origin):
 def extract_html_links(
     body: bytes,
     base_url: str,
+    *,
+    learned_profile: SiteProfile | None = None,
 ) -> list[str]:
 
     if not body.strip():
@@ -92,6 +94,18 @@ def extract_html_links(
             node.tag for node in element.iterancestors()
             if isinstance(node.tag, str)
         }
+
+        # In a fixed learned replay, pure navigation links without
+        # article evidence should not consume the article verification budget.
+        # Broad discovery is unchanged. A matching article pattern, a
+        # headline/article container, or another non-navigation occurrence
+        # keeps the candidate eligible.
+        if (learned_profile is not None and learned_profile.url_patterns
+                and ancestors & {"nav", "footer", "header"}
+                and not ancestors & {"h1", "h2", "h3", "h4", "article"}
+                and not element.xpath(".//h1 | .//h2 | .//h3 | .//h4")
+                and not article_candidate_score(learned_profile, url)):
+            continue
 
         title = " ".join(element.text_content().split())
         leaf = urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]

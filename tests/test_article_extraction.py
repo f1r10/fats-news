@@ -443,3 +443,20 @@ async def test_site_learning_reuses_live_feed_dates_without_refetching_article()
     assert by_url[URL].metadata.get("source_document")==feed_url
     assert by_url[novel].published_at==DATE
     assert any(o.kind==SourceKind.RSS for o in result.observations)
+
+
+def test_learned_listing_excludes_pure_navigation_but_preserves_article_evidence():
+    profile = SiteProfile(site_url=ROOT, url_patterns=(
+        URLPattern(segments=("=news", ":numeric_id"), support=20, observations=3),
+    ))
+    body = b"""<html><body><nav>
+        <a href="/category">Category</a><a href="/news/1">Known article</a>
+        <h2><a href="/new-section/story">Headline</a></h2>
+        <a href="/also-in-main">Navigation</a></nav>
+        <main><a href="/also-in-main">Story in main</a></main>
+        <footer><a href="/privacy">Privacy</a></footer></body></html>"""
+    broad = set(extract_html_links(body, ROOT))
+    learned = set(extract_html_links(body, ROOT, learned_profile=profile))
+    assert broad - learned == {ROOT + "category", ROOT + "privacy"}
+    assert learned == {ROOT + "news/1", ROOT + "new-section/story", ROOT + "also-in-main"}
+    assert set(extract_html_links(body, ROOT, learned_profile=SiteProfile(site_url=ROOT))) == broad

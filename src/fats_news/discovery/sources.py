@@ -240,6 +240,8 @@ async def fetch_source(
 ) -> SourceFetch:
 
     started = time.perf_counter()
+    navigation_profile = (html_profile if hours == 24 and defer_html
+                          and explicit_listing else None)
 
     observation = SourceObservation(url=url)
     guard = policy.source_guard(url)
@@ -353,7 +355,7 @@ async def fetch_source(
                         kind=SourceKind.HTML_LISTING,
                         parser_id="html_listing",
                         structure_signature="html_listing:v1",
-                        links=extract_html_links(response.content, response.url),
+                        links=extract_html_links(response.content, response.url, learned_profile=navigation_profile),
                     )
 
         finally:
@@ -601,7 +603,7 @@ async def fetch_source(
                     observation.content_bytes += len(page.content)
                     parse_started = time.perf_counter()
                     cards = parse_listing_html(page.content, page.url)
-                    links = extract_html_links(page.content, page.url)
+                    links = extract_html_links(page.content, page.url, learned_profile=navigation_profile)
                     next_links = advertised_html_next(page.content, page.url)
                     elapsed = (time.perf_counter() - parse_started) * 1000
                     observation.parsing_duration_ms += elapsed
