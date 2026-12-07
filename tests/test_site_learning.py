@@ -351,36 +351,34 @@ async def test_aawsat_alias_overlap_eliminates_article_fetches_and_redundant_hom
 
 
 @pytest.mark.asyncio
-async def test_deep_budget_optimizer_preserves_reference_and_baseline(monkeypatch):
+async def test_deep_training_activates_without_repeated_cost_experiments(tmp_path, monkeypatch):
     from fats_news.brain import site_learning as sl
-    from fats_news.brain.models import SiteProfile,SourcePlan
-    from fats_news.core.models import Article,SourceKind,DiscoveryReport,ScanMetrics
-    from fats_news.discovery.sources import SourceDiscovery
-    from types import SimpleNamespace
-    from datetime import timedelta
-    recent=Article(ROOT+"news/1",published_at=NOW-timedelta(minutes=20))
-    other=Article(ROOT+"news/2",published_at=NOW-timedelta(minutes=30))
-    old=Article(ROOT+"news/old",published_at=NOW-timedelta(hours=30))
-    reference=SourceDiscovery(articles=[recent,old],truncated=True)
-    baseline=SourceDiscovery(articles=[recent,other,old])
-    profile=SiteProfile(ROOT,learned_window_hours=24,sources=(
-        SourcePlan(ROOT,SourceKind.HTML_LISTING,"html_listing"),))
-    calls=[]
-    async def replay(profile,hours,now,**kw):
-        cap=kw["article_budget"]
-        calls.append(cap)
-        # A zero budget matches the reference but misses a newly observed
-        # article from the original live replay, and must be rejected.
-        candidate=reference if cap==0 else baseline
-        report=DiscoveryReport(ROOT,now,hours,articles=candidate.articles,
-            metrics=ScanMetrics(http_requests=cap+2))
-        return SimpleNamespace(report=report),candidate,None,True
-    monkeypatch.setattr(sl,"replay",replay)
-    cap,optimized,trials,stop=await sl.optimize_article_budget(profile,reference,baseline,24,NOW,target=ROOT)
-    assert not stop and cap==8 and optimized
-    assert calls==[0,8]
-    assert not trials[0]["accepted"] and trials[0]["baseline_preserved"]==.5
-    assert trials[1]["accepted"]
+    from fats_news.brain.models import SiteProfile, SourcePlan
+    from fats_news.core.models import SourceKind, ScanMetrics
+    from fats_news.discovery.sources import SourceDiscovery, SourceObservation
+    from fats_news.parsers.registry import ParserRegistry
+    rows = ParserRegistry().parse(feed().encode(), FEED).articles
+    reference = SourceDiscovery(articles=rows, source_articles={FEED: rows},
+        observations=[SourceObservation(url=FEED, success=True, kind=SourceKind.RSS,
+            parser_id="rss", parser_version=1, articles_found=4, dated_articles=4, recent_articles=2)],
+        truncated=True)
+    async def explore(*args, **kwargs):
+        return reference, ScanMetrics(), ROOT, None, None, False
+    monkeypatch.setattr(sl, "explore", explore)
+    profile = SiteProfile(ROOT, learned_window_hours=24, sources=(
+        SourcePlan(FEED, SourceKind.RSS, "rss", observed_window_hours=125, date_quality=1),))
+    monkeypatch.setattr(sl, "choose_profile", lambda *args: profile)
+    calls = []
+    def handler(req):
+        calls.append(str(req.url))
+        if req.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /")
+        assert str(req.url) == FEED
+        return httpx.Response(200, text=feed())
+    evidence = await sl.train_site(ROOT, (24,), path=tmp_path/"study.sqlite3", now=NOW,
+        deep=True, accept_provisional=True, transport=httpx.MockTransport(handler))
+    assert evidence["windows"][0]["activated"], evidence
+    assert calls == [ROOT+"robots.txt", FEED]
 
 
 @pytest.mark.asyncio

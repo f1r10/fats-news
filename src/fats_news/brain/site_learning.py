@@ -61,7 +61,6 @@ TRAIN_LIMITS = dict(max_requests=240, max_total_bytes=100*1024*1024,
                     max_elapsed_seconds=180, max_source_documents=120)
 DEEP_TRAIN_LIMITS = dict(max_requests=480,max_total_bytes=160*1024*1024,
                          max_elapsed_seconds=300,max_source_documents=160)
-ARTICLE_BUDGETS=(0,8,20)
 
 
 def learning_path():
@@ -861,36 +860,6 @@ def assessment(reference,candidate,hours,now):
             "audit_reasons":list(audit.reasons)+(["reference_unresolved_publication_conflicts"] if reference_conflicts else [])}
 
 
-async def optimize_article_budget(profile,reference,baseline,hours,now,*,target,transport=None,limits=None,pacing=None):
-    """Independent cost experiments; never trade away observed article/date evidence.
-
-    Run only on activated HTML plans. Compare with both the deeper reference
-    and the original successful live replay, not an in-memory fake replay.
-    """
-    trials=[]
-    if not any(s.kind==SourceKind.HTML_LISTING for s in planned_sources(profile)):
-        return None,None,trials,False
-    baseline_dates=confirmed_map(baseline,hours,now)
-    for cap in ARTICLE_BUDGETS:
-        result,candidate,reason,horizon=await replay(profile,hours,now,requested=target,
-            transport=transport,limits=limits,pacing=pacing,article_budget=cap)
-        measured=assessment(reference,candidate,hours,now)
-        current=confirmed_map(candidate,hours,now)
-        preserved=sum(current.get(u)==stamp for u,stamp in baseline_dates.items())/len(baseline_dates) if baseline_dates else 0
-        accepted=(reason is None and horizon and measured["observed_recall"] is not None
-                  and measured["observed_recall"]>=.99 and measured["date_conflicts"]==0
-                  and preserved>=.99 and not any(relevant_conflict(a,hours,now) for a in result.report.articles))
-        trials.append({"article_budget":cap,"accepted":accepted,"status":reason or "replay_evaluated",
-                       "confirmed":len(current),"reference_recall":measured["observed_recall"],
-                       "baseline_preserved":preserved,"http_requests":result.report.metrics.http_requests,
-                       "duration_ms":round(result.report.metrics.duration_ms,2)})
-        if reason in ("learned_access_restricted","learned_source_policy_changed","learned_configuration_changed","learned_resource_limit"):
-            return None,None,trials,True
-        if accepted:
-            return cap,(result,measured),trials,False
-    return None,None,trials,False
-
-
 def partial_reasons_allowed(validation_reasons, execution_reasons, *, hours):
     """Low aggregate date quality is not evidence that every URL is invalid.
 
@@ -1031,28 +1000,6 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
                     saved["partial_conflict_quarantine"]=bool(proof["replay_unresolved_conflicts"])
                     best_partial=(rank,candidate_profile,saved)
             if good and (proof["audit_passed"] or accept_provisional):
-                if deep:
-                    cap,optimized,trials,halt=await optimize_article_budget(candidate_profile,reference,candidate,hours,now,
-                        target=target,transport=transport,limits=replay_limits,pacing=pacing)
-                    proof["optimization_trials"]=trials
-                    if halt:
-                        stop=True
-                        stop_cause="optimization_stopped"
-                        proof["status"]="optimization_stopped"
-                        break
-                    if optimized is not None:
-                        faster,measured=optimized
-                        # Even an accepted smaller cap is not an improvement
-                        # if request cost did not actually fall. A strict audit
-                        # must also survive optimization without downgrade.
-                        if (faster.report.metrics.http_requests<result.report.metrics.http_requests
-                                and (measured["audit_passed"] or accept_provisional)):
-                            proof.update(measured)
-                            proof["article_budget"]=cap
-                            proof["baseline_replay_metrics"]=proof["replay_metrics"]
-                            proof["replay_metrics"]=asdict(faster.report.metrics)
-                            proof["replay_warnings"]=faster.report.errors[:20]
-                            proof["validation_reasons"]=list(faster.validation.reasons)
                 proof["activated"]=True
                 proof["status"]="observed_reference_validated" if proof["audit_passed"] else "provisional_activated"
                 active.append((hours,candidate_profile,dict(proof)))
@@ -1311,10 +1258,10 @@ def main(argv=None):
     p.add_argument("--domains-file",type=Path,help="One publisher origin per line; # comments allowed")
     p.add_argument("--workers",type=int,default=3)
     p.add_argument("--summary",action="store_true",help="Compact batch results; full learning evidence stays in SQLite")
-    p.add_argument("--windows",default="1,24,72")
+    p.add_argument("--windows",default="24")
     p.add_argument("--confirm-authorized",action="store_true")
     p.add_argument("--accept-provisional",action="store_true",help="Activate a matching bounded replay even if reference coverage is incomplete")
-    p.add_argument("--deep",action="store_true",help="Use a deeper reference and independently benchmark smaller runtime article budgets")
+    p.add_argument("--deep",action="store_true",help="Use a deeper bounded reference before validating a reusable plan")
     p.add_argument("--include-results",action="store_true",help="Include current confirmed reference URLs in single-site JSON even if learning stops; not stored in Brain")
     modes=p.add_mutually_exclusive_group()
     modes.add_argument("--show",action="store_true",help="Read latest learning evidence without network access")
