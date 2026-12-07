@@ -73,8 +73,9 @@ def learning_path():
 
 
 class PacingState:
-    """One shared scheduling state across training and its independent replays."""
-    def __init__(self):
+    """Shared pacing across the reference and independent learning replays."""
+    def __init__(self, min_delay=0.0):
+        self.min_delay = min_delay
         self.delays = {}
         self.last = {}
         self.locks = {}
@@ -87,7 +88,7 @@ class SiteLearningClient(HTTPClient):
 
     async def _request_once(self, url):
         from urllib.robotparser import RobotFileParser
-        key = site_key(str(url))
+        key = url.host.lower().removeprefix('www.')
         state = self.pacing
         async def send():
             try:
@@ -106,11 +107,12 @@ class SiteLearningClient(HTTPClient):
                     # training session even if a later document changes it.
                     state.delays[key] = max(delay,state.delays.get(key,0))
             return response
-        delay = state.delays.get(key,0)
+        delay = max(state.min_delay,state.delays.get(key,0))
         if not delay:
             return await send()
         lock = state.locks.setdefault(key,asyncio.Lock())
         async with lock:
+            delay = max(state.min_delay,state.delays.get(key,0))
             wait = max(0,delay-(time.monotonic()-state.last.get(key,0)))
             if wait >= self.deadline-time.monotonic():
                 self.resource_limited = True
@@ -629,6 +631,8 @@ async def explore(target,hours,now,*,limits=None,transport=None,pacing=None,prio
     started = time.monotonic()
     target = target_origin(target)
     budget = limits or (DEEP_TRAIN_LIMITS if deep else TRAIN_LIMITS)
+    if pacing is None:
+        pacing = PacingState(min_delay=0.25 if transport is None else 0.0)
     async with SiteLearningClient(metrics=metrics,transport=transport,retries=0,pacing=pacing,**budget) as client:
         if deep:
             from fats_news.discovery.articles import ArticleRequestBudget
@@ -882,7 +886,7 @@ async def train_site(target,windows=(1,24,72),*,path=None,now=None,accept_provis
     if not windows or len(windows)>6 or any(type(h)!=int or not 1<=h<=720 for h in windows):
         raise ValueError("Choose 1–6 learning windows of 1–720 hours")
     path=Path(path or learning_path())
-    pacing=PacingState()
+    pacing=PacingState(min_delay=0.25 if transport is None else 0.0)
     _,prior=lookup_plan(target,1,path)
     # Successful reusable structured roots are hints, not permanent bans
     # on other sources. No raw article rows are kept between studies.
@@ -1256,7 +1260,7 @@ def main(argv=None):
     p=argparse.ArgumentParser(prog="fast-news site-learn",description=__doc__)
     p.add_argument("site",nargs="?")
     p.add_argument("--domains-file",type=Path,help="One publisher origin per line; # comments allowed")
-    p.add_argument("--workers",type=int,default=3)
+    p.add_argument("--workers",type=int,default=2)
     p.add_argument("--summary",action="store_true",help="Compact batch results; full learning evidence stays in SQLite")
     p.add_argument("--windows",default="24")
     p.add_argument("--confirm-authorized",action="store_true")

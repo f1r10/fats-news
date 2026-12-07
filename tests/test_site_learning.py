@@ -932,3 +932,29 @@ async def test_restricted_learning_exports_observed_results_without_activating_o
 def test_partial_date_quality_gate(hours,valid,execution,expected):
     from fats_news.brain.site_learning import partial_reasons_allowed
     assert partial_reasons_allowed(valid,execution,hours=hours) is expected
+
+
+@pytest.mark.asyncio
+async def test_learning_pacing_serializes_www_and_apex_across_clients():
+    import asyncio
+    import time
+    from fats_news.brain.site_learning import PacingState, SiteLearningClient
+    pacing = PacingState(min_delay=.01)
+    starts = []
+    in_flight = 0
+    peak = 0
+    async def handler(req):
+        nonlocal in_flight, peak
+        starts.append(time.monotonic())
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(.005)
+        in_flight -= 1
+        return httpx.Response(200, text="ok")
+    transport = httpx.MockTransport(handler)
+    async with SiteLearningClient(transport=transport, pacing=pacing) as first:
+        async with SiteLearningClient(transport=transport, pacing=pacing) as second:
+            await asyncio.gather(first.get(ROOT+"a"), second.get("https://www.publisher.example.com/b"),
+                                 first.get(ROOT+"c"))
+    assert peak == 1 and len(starts) == 3
+    assert all(b-a >= .01 for a,b in zip(starts,starts[1:]))
