@@ -487,7 +487,7 @@ async def test_day_only_sitemap_budget_checks_recent_day_first():
     old, recent = ROOT + "news/old", ROOT + "news/recent"
     def row(url, raw):
         return Article(url, metadata={"publication_field": "news:publication_date", "publication_raw": raw})
-    doc = ParsedDocument(kind=SourceKind.NEWS_SITEMAP,
+    doc = ParsedDocument(kind=SourceKind.NEWS_SITEMAP, parser_id="news_xml",
         articles=[row(old, "2026-12-01"), row(recent, "2026-12-04")])
     requested = []
     def handler(req):
