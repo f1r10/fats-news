@@ -1,0 +1,1041 @@
+{
+  "schema": 1,
+  "provenance": "synthetic, authored UTC truth; not recorded publisher traffic",
+  "cases": [
+    {
+      "name": "rss",
+      "origin": "https://fixture.example/",
+      "limits": {
+        "max_requests": 80,
+        "max_total_bytes": 33554432,
+        "max_elapsed_seconds": 20,
+        "max_source_documents": 40
+      },
+      "days": [
+        {
+          "now": "2026-12-05T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/5-0",
+              "published_at": "2026-12-05T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-1",
+              "published_at": "2026-12-05T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-2",
+              "published_at": "2026-12-03T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-3",
+              "published_at": "2026-12-02T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><head><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/rss.xml\"></head></html>",
+              "headers": {}
+            },
+            "/rss.xml": {
+              "body": "<rss><channel><item><title>Fixture article</title><link>https://fixture.example/news/5-0</link><pubDate>Sat, 05 Dec 2026 16:30:00 GMT</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/5-1</link><pubDate>Sat, 05 Dec 2026 07:00:00 GMT</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/5-2</link><pubDate>Thu, 03 Dec 2026 17:00:00 GMT</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/5-3</link><pubDate>Wed, 02 Dec 2026 09:00:00 GMT</pubDate></item></channel></rss>",
+              "headers": {
+                "etag": "\"5\""
+              }
+            }
+          }
+        },
+        {
+          "now": "2026-12-06T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/6-0",
+              "published_at": "2026-12-06T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-1",
+              "published_at": "2026-12-06T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-2",
+              "published_at": "2026-12-04T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-3",
+              "published_at": "2026-12-03T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><head><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/rss.xml\"></head></html>",
+              "headers": {}
+            },
+            "/rss.xml": {
+              "body": "<rss><channel><item><title>Fixture article</title><link>https://fixture.example/news/6-0</link><pubDate>Sun, 06 Dec 2026 16:30:00 GMT</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/6-1</link><pubDate>Sun, 06 Dec 2026 07:00:00 GMT</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/6-2</link><pubDate>Fri, 04 Dec 2026 17:00:00 GMT</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/6-3</link><pubDate>Thu, 03 Dec 2026 09:00:00 GMT</pubDate></item></channel></rss>",
+              "headers": {
+                "etag": "\"6\""
+              }
+            }
+          }
+        },
+        {
+          "now": "2026-12-07T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/7-0",
+              "published_at": "2026-12-07T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-1",
+              "published_at": "2026-12-07T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-2",
+              "published_at": "2026-12-05T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-3",
+              "published_at": "2026-12-04T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><head><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/rss.xml\"></head></html>",
+              "headers": {}
+            },
+            "/rss.xml": {
+              "body": "<rss><channel><item><title>Fixture article</title><link>https://fixture.example/news/7-0</link><pubDate>Mon, 07 Dec 2026 16:30:00 GMT</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/7-1</link><pubDate>Mon, 07 Dec 2026 07:00:00 GMT</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/7-2</link><pubDate>Sat, 05 Dec 2026 17:00:00 GMT</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/7-3</link><pubDate>Fri, 04 Dec 2026 09:00:00 GMT</pubDate></item></channel></rss>",
+              "headers": {
+                "etag": "\"7\""
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "atom",
+      "origin": "https://fixture.example/",
+      "limits": {
+        "max_requests": 80,
+        "max_total_bytes": 33554432,
+        "max_elapsed_seconds": 20,
+        "max_source_documents": 40
+      },
+      "days": [
+        {
+          "now": "2026-12-05T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/5-0",
+              "published_at": "2026-12-05T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-1",
+              "published_at": "2026-12-05T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-2",
+              "published_at": "2026-12-03T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-3",
+              "published_at": "2026-12-02T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><head><link rel=\"alternate\" type=\"application/atom+xml\" href=\"/atom.xml\"></head></html>",
+              "headers": {}
+            },
+            "/atom.xml": {
+              "body": "<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><id>https://fixture.example/news/5-0</id><title>Fixture article</title><link href=\"https://fixture.example/news/5-0\"/><published>2026-12-05T16:30:00Z</published></entry><entry><id>https://fixture.example/news/5-1</id><title>Fixture article</title><link href=\"https://fixture.example/news/5-1\"/><published>2026-12-05T07:00:00Z</published></entry><entry><id>https://fixture.example/news/5-2</id><title>Fixture article</title><link href=\"https://fixture.example/news/5-2\"/><published>2026-12-03T17:00:00Z</published></entry><entry><id>https://fixture.example/news/5-3</id><title>Fixture article</title><link href=\"https://fixture.example/news/5-3\"/><published>2026-12-02T09:00:00Z</published></entry></feed>",
+              "headers": {
+                "etag": "\"5\""
+              }
+            }
+          }
+        },
+        {
+          "now": "2026-12-06T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/6-0",
+              "published_at": "2026-12-06T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-1",
+              "published_at": "2026-12-06T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-2",
+              "published_at": "2026-12-04T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-3",
+              "published_at": "2026-12-03T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><head><link rel=\"alternate\" type=\"application/atom+xml\" href=\"/atom.xml\"></head></html>",
+              "headers": {}
+            },
+            "/atom.xml": {
+              "body": "<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><id>https://fixture.example/news/6-0</id><title>Fixture article</title><link href=\"https://fixture.example/news/6-0\"/><published>2026-12-06T16:30:00Z</published></entry><entry><id>https://fixture.example/news/6-1</id><title>Fixture article</title><link href=\"https://fixture.example/news/6-1\"/><published>2026-12-06T07:00:00Z</published></entry><entry><id>https://fixture.example/news/6-2</id><title>Fixture article</title><link href=\"https://fixture.example/news/6-2\"/><published>2026-12-04T17:00:00Z</published></entry><entry><id>https://fixture.example/news/6-3</id><title>Fixture article</title><link href=\"https://fixture.example/news/6-3\"/><published>2026-12-03T09:00:00Z</published></entry></feed>",
+              "headers": {
+                "etag": "\"6\""
+              }
+            }
+          }
+        },
+        {
+          "now": "2026-12-07T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/7-0",
+              "published_at": "2026-12-07T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-1",
+              "published_at": "2026-12-07T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-2",
+              "published_at": "2026-12-05T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-3",
+              "published_at": "2026-12-04T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><head><link rel=\"alternate\" type=\"application/atom+xml\" href=\"/atom.xml\"></head></html>",
+              "headers": {}
+            },
+            "/atom.xml": {
+              "body": "<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><id>https://fixture.example/news/7-0</id><title>Fixture article</title><link href=\"https://fixture.example/news/7-0\"/><published>2026-12-07T16:30:00Z</published></entry><entry><id>https://fixture.example/news/7-1</id><title>Fixture article</title><link href=\"https://fixture.example/news/7-1\"/><published>2026-12-07T07:00:00Z</published></entry><entry><id>https://fixture.example/news/7-2</id><title>Fixture article</title><link href=\"https://fixture.example/news/7-2\"/><published>2026-12-05T17:00:00Z</published></entry><entry><id>https://fixture.example/news/7-3</id><title>Fixture article</title><link href=\"https://fixture.example/news/7-3\"/><published>2026-12-04T09:00:00Z</published></entry></feed>",
+              "headers": {
+                "etag": "\"7\""
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "newsmap",
+      "origin": "https://fixture.example/",
+      "limits": {
+        "max_requests": 80,
+        "max_total_bytes": 33554432,
+        "max_elapsed_seconds": 20,
+        "max_source_documents": 40
+      },
+      "days": [
+        {
+          "now": "2026-12-05T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/5-0",
+              "published_at": "2026-12-05T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-1",
+              "published_at": "2026-12-05T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-2",
+              "published_at": "2026-12-03T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-3",
+              "published_at": "2026-12-02T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\nSitemap: https://fixture.example/news-sitemap.xml\n"
+            },
+            "/": {
+              "body": "<html><body>News</body></html>"
+            },
+            "/news-sitemap.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/5-0</loc><news:news><news:publication_date>2026-12-05T16:30:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/5-1</loc><news:news><news:publication_date>2026-12-05T07:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/5-2</loc><news:news><news:publication_date>2026-12-03T17:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/5-3</loc><news:news><news:publication_date>2026-12-02T09:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            }
+          }
+        },
+        {
+          "now": "2026-12-06T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/6-0",
+              "published_at": "2026-12-06T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-1",
+              "published_at": "2026-12-06T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-2",
+              "published_at": "2026-12-04T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-3",
+              "published_at": "2026-12-03T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\nSitemap: https://fixture.example/news-sitemap.xml\n"
+            },
+            "/": {
+              "body": "<html><body>News</body></html>"
+            },
+            "/news-sitemap.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/6-0</loc><news:news><news:publication_date>2026-12-06T16:30:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/6-1</loc><news:news><news:publication_date>2026-12-06T07:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/6-2</loc><news:news><news:publication_date>2026-12-04T17:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/6-3</loc><news:news><news:publication_date>2026-12-03T09:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            }
+          }
+        },
+        {
+          "now": "2026-12-07T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/7-0",
+              "published_at": "2026-12-07T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-1",
+              "published_at": "2026-12-07T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-2",
+              "published_at": "2026-12-05T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-3",
+              "published_at": "2026-12-04T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\nSitemap: https://fixture.example/news-sitemap.xml\n"
+            },
+            "/": {
+              "body": "<html><body>News</body></html>"
+            },
+            "/news-sitemap.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/7-0</loc><news:news><news:publication_date>2026-12-07T16:30:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/7-1</loc><news:news><news:publication_date>2026-12-07T07:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/7-2</loc><news:news><news:publication_date>2026-12-05T17:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/7-3</loc><news:news><news:publication_date>2026-12-04T09:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "index",
+      "origin": "https://fixture.example/",
+      "limits": {
+        "max_requests": 80,
+        "max_total_bytes": 33554432,
+        "max_elapsed_seconds": 20,
+        "max_source_documents": 40
+      },
+      "days": [
+        {
+          "now": "2026-12-05T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/5-0",
+              "published_at": "2026-12-05T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-1",
+              "published_at": "2026-12-05T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-2",
+              "published_at": "2026-12-03T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-3",
+              "published_at": "2026-12-02T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\nSitemap: https://fixture.example/sitemap.xml\n"
+            },
+            "/": {
+              "body": "<html><body>News</body></html>"
+            },
+            "/sitemap.xml": {
+              "body": "<sitemapindex><sitemap><loc>https://fixture.example/news-a.xml</loc></sitemap><sitemap><loc>https://fixture.example/branch.xml</loc></sitemap></sitemapindex>",
+              "headers": {
+                "etag": "\"5\""
+              }
+            },
+            "/branch.xml": {
+              "body": "<sitemapindex><sitemap><loc>https://fixture.example/news-b.xml</loc></sitemap></sitemapindex>",
+              "headers": {}
+            },
+            "/news-a.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/5-0</loc><news:news><news:publication_date>2026-12-05T16:30:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/5-1</loc><news:news><news:publication_date>2026-12-05T07:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            },
+            "/news-b.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/5-2</loc><news:news><news:publication_date>2026-12-03T17:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/5-3</loc><news:news><news:publication_date>2026-12-02T09:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            }
+          }
+        },
+        {
+          "now": "2026-12-06T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/6-0",
+              "published_at": "2026-12-06T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-1",
+              "published_at": "2026-12-06T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-2",
+              "published_at": "2026-12-04T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-3",
+              "published_at": "2026-12-03T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\nSitemap: https://fixture.example/sitemap.xml\n"
+            },
+            "/": {
+              "body": "<html><body>News</body></html>"
+            },
+            "/sitemap.xml": {
+              "body": "<sitemapindex><sitemap><loc>https://fixture.example/news-a.xml</loc></sitemap><sitemap><loc>https://fixture.example/branch.xml</loc></sitemap></sitemapindex>",
+              "headers": {
+                "etag": "\"6\""
+              }
+            },
+            "/branch.xml": {
+              "body": "<sitemapindex><sitemap><loc>https://fixture.example/news-b.xml</loc></sitemap></sitemapindex>",
+              "headers": {}
+            },
+            "/news-a.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/6-0</loc><news:news><news:publication_date>2026-12-06T16:30:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/6-1</loc><news:news><news:publication_date>2026-12-06T07:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            },
+            "/news-b.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/6-2</loc><news:news><news:publication_date>2026-12-04T17:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/6-3</loc><news:news><news:publication_date>2026-12-03T09:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            }
+          }
+        },
+        {
+          "now": "2026-12-07T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/7-0",
+              "published_at": "2026-12-07T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-1",
+              "published_at": "2026-12-07T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-2",
+              "published_at": "2026-12-05T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-3",
+              "published_at": "2026-12-04T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\nSitemap: https://fixture.example/sitemap.xml\n"
+            },
+            "/": {
+              "body": "<html><body>News</body></html>"
+            },
+            "/sitemap.xml": {
+              "body": "<sitemapindex><sitemap><loc>https://fixture.example/news-a.xml</loc></sitemap><sitemap><loc>https://fixture.example/branch.xml</loc></sitemap></sitemapindex>",
+              "headers": {
+                "etag": "\"7\""
+              }
+            },
+            "/branch.xml": {
+              "body": "<sitemapindex><sitemap><loc>https://fixture.example/news-b.xml</loc></sitemap></sitemapindex>",
+              "headers": {}
+            },
+            "/news-a.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/7-0</loc><news:news><news:publication_date>2026-12-07T16:30:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/7-1</loc><news:news><news:publication_date>2026-12-07T07:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            },
+            "/news-b.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/7-2</loc><news:news><news:publication_date>2026-12-05T17:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/7-3</loc><news:news><news:publication_date>2026-12-04T09:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "undated_html",
+      "origin": "https://fixture.example/",
+      "limits": {
+        "max_requests": 80,
+        "max_total_bytes": 33554432,
+        "max_elapsed_seconds": 20,
+        "max_source_documents": 40
+      },
+      "days": [
+        {
+          "now": "2026-12-05T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/5-0",
+              "published_at": "2026-12-05T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-1",
+              "published_at": "2026-12-05T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-2",
+              "published_at": "2026-12-03T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-3",
+              "published_at": "2026-12-02T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><body><a href=\"/latest-news\">Latest news</a></body></html>",
+              "headers": {}
+            },
+            "/latest-news": {
+              "body": "<html><body><article><h2><a href=\"https://fixture.example/news/5-0\">A synthetic headline for news 5-0</a></h2></article><article><h2><a href=\"https://fixture.example/news/5-1\">A synthetic headline for news 5-1</a></h2></article><article><h2><a href=\"https://fixture.example/news/5-2\">A synthetic headline for news 5-2</a></h2></article><article><h2><a href=\"https://fixture.example/news/5-3\">A synthetic headline for news 5-3</a></h2></article></body></html>",
+              "headers": {}
+            },
+            "/news/5-0": {
+              "body": "<html><head><meta property=\"og:type\" content=\"article\"><meta property=\"article:published_time\" content=\"2026-12-05T16:30:00Z\"><meta property=\"og:title\" content=\"Synthetic headline\"></head><body><h1>Synthetic headline</h1></body></html>",
+              "headers": {}
+            },
+            "/news/5-1": {
+              "body": "<html><head><meta property=\"og:type\" content=\"article\"><meta property=\"article:published_time\" content=\"2026-12-05T07:00:00Z\"><meta property=\"og:title\" content=\"Synthetic headline\"></head><body><h1>Synthetic headline</h1></body></html>",
+              "headers": {}
+            },
+            "/news/5-2": {
+              "body": "<html><head><meta property=\"og:type\" content=\"article\"><meta property=\"article:published_time\" content=\"2026-12-03T17:00:00Z\"><meta property=\"og:title\" content=\"Synthetic headline\"></head><body><h1>Synthetic headline</h1></body></html>",
+              "headers": {}
+            },
+            "/news/5-3": {
+              "body": "<html><head><meta property=\"og:type\" content=\"article\"><meta property=\"article:published_time\" content=\"2026-12-02T09:00:00Z\"><meta property=\"og:title\" content=\"Synthetic headline\"></head><body><h1>Synthetic headline</h1></body></html>",
+              "headers": {}
+            }
+          }
+        },
+        {
+          "now": "2026-12-06T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/6-0",
+              "published_at": "2026-12-06T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-1",
+              "published_at": "2026-12-06T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-2",
+              "published_at": "2026-12-04T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-3",
+              "published_at": "2026-12-03T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><body><a href=\"/latest-news\">Latest news</a></body></html>",
+              "headers": {}
+            },
+            "/latest-news": {
+              "body": "<html><body><article><h2><a href=\"https://fixture.example/news/6-0\">A synthetic headline for news 6-0</a></h2></article><article><h2><a href=\"https://fixture.example/news/6-1\">A synthetic headline for news 6-1</a></h2></article><article><h2><a href=\"https://fixture.example/news/6-2\">A synthetic headline for news 6-2</a></h2></article><article><h2><a href=\"https://fixture.example/news/6-3\">A synthetic headline for news 6-3</a></h2></article></body></html>",
+              "headers": {}
+            },
+            "/news/6-0": {
+              "body": "<html><head><meta property=\"og:type\" content=\"article\"><meta property=\"article:published_time\" content=\"2026-12-06T16:30:00Z\"><meta property=\"og:title\" content=\"Synthetic headline\"></head><body><h1>Synthetic headline</h1></body></html>",
+              "headers": {}
+            },
+            "/news/6-1": {
+              "body": "<html><head><meta property=\"og:type\" content=\"article\"><meta property=\"article:published_time\" content=\"2026-12-06T07:00:00Z\"><meta property=\"og:title\" content=\"Synthetic headline\"></head><body><h1>Synthetic headline</h1></body></html>",
+              "headers": {}
+            },
+            "/news/6-2": {
+              "body": "<html><head><meta property=\"og:type\" content=\"article\"><meta property=\"article:published_time\" content=\"2026-12-04T17:00:00Z\"><meta property=\"og:title\" content=\"Synthetic headline\"></head><body><h1>Synthetic headline</h1></body></html>",
+              "headers": {}
+            },
+            "/news/6-3": {
+              "body": "<html><head><meta property=\"og:type\" content=\"article\"><meta property=\"article:published_time\" content=\"2026-12-03T09:00:00Z\"><meta property=\"og:title\" content=\"Synthetic headline\"></head><body><h1>Synthetic headline</h1></body></html>",
+              "headers": {}
+            }
+          }
+        },
+        {
+          "now": "2026-12-07T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/7-0",
+              "published_at": "2026-12-07T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-1",
+              "published_at": "2026-12-07T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-2",
+              "published_at": "2026-12-05T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-3",
+              "published_at": "2026-12-04T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><body><a href=\"/latest-news\">Latest news</a></body></html>",
+              "headers": {}
+            },
+            "/latest-news": {
+              "body": "<html><body><article><h2><a href=\"https://fixture.example/news/7-0\">A synthetic headline for news 7-0</a></h2></article><article><h2><a href=\"https://fixture.example/news/7-1\">A synthetic headline for news 7-1</a></h2></article><article><h2><a href=\"https://fixture.example/news/7-2\">A synthetic headline for news 7-2</a></h2></article><article><h2><a href=\"https://fixture.example/news/7-3\">A synthetic headline for news 7-3</a></h2></article></body></html>",
+              "headers": {}
+            },
+            "/news/7-0": {
+              "body": "<html><head><meta property=\"og:type\" content=\"article\"><meta property=\"article:published_time\" content=\"2026-12-07T16:30:00Z\"><meta property=\"og:title\" content=\"Synthetic headline\"></head><body><h1>Synthetic headline</h1></body></html>",
+              "headers": {}
+            },
+            "/news/7-1": {
+              "body": "<html><head><meta property=\"og:type\" content=\"article\"><meta property=\"article:published_time\" content=\"2026-12-07T07:00:00Z\"><meta property=\"og:title\" content=\"Synthetic headline\"></head><body><h1>Synthetic headline</h1></body></html>",
+              "headers": {}
+            },
+            "/news/7-2": {
+              "body": "<html><head><meta property=\"og:type\" content=\"article\"><meta property=\"article:published_time\" content=\"2026-12-05T17:00:00Z\"><meta property=\"og:title\" content=\"Synthetic headline\"></head><body><h1>Synthetic headline</h1></body></html>",
+              "headers": {}
+            },
+            "/news/7-3": {
+              "body": "<html><head><meta property=\"og:type\" content=\"article\"><meta property=\"article:published_time\" content=\"2026-12-04T09:00:00Z\"><meta property=\"og:title\" content=\"Synthetic headline\"></head><body><h1>Synthetic headline</h1></body></html>",
+              "headers": {}
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "offset",
+      "origin": "https://fixture.example/",
+      "limits": {
+        "max_requests": 80,
+        "max_total_bytes": 33554432,
+        "max_elapsed_seconds": 20,
+        "max_source_documents": 40
+      },
+      "days": [
+        {
+          "now": "2026-12-05T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/5-0",
+              "published_at": "2026-12-05T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-1",
+              "published_at": "2026-12-05T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-2",
+              "published_at": "2026-12-03T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-3",
+              "published_at": "2026-12-02T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><head><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/rss.xml\"></head></html>",
+              "headers": {}
+            },
+            "/rss.xml": {
+              "body": "<rss><channel><item><title>Fixture article</title><link>https://fixture.example/news/5-0</link><pubDate>Sat, 05 Dec 2026 19:30:00 +0300</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/5-1</link><pubDate>Sat, 05 Dec 2026 10:00:00 +0300</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/5-2</link><pubDate>Thu, 03 Dec 2026 20:00:00 +0300</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/5-3</link><pubDate>Wed, 02 Dec 2026 12:00:00 +0300</pubDate></item></channel></rss>",
+              "headers": {
+                "etag": "\"5\""
+              }
+            }
+          }
+        },
+        {
+          "now": "2026-12-06T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/6-0",
+              "published_at": "2026-12-06T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-1",
+              "published_at": "2026-12-06T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-2",
+              "published_at": "2026-12-04T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-3",
+              "published_at": "2026-12-03T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><head><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/rss.xml\"></head></html>",
+              "headers": {}
+            },
+            "/rss.xml": {
+              "body": "<rss><channel><item><title>Fixture article</title><link>https://fixture.example/news/6-0</link><pubDate>Sun, 06 Dec 2026 19:30:00 +0300</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/6-1</link><pubDate>Sun, 06 Dec 2026 10:00:00 +0300</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/6-2</link><pubDate>Fri, 04 Dec 2026 20:00:00 +0300</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/6-3</link><pubDate>Thu, 03 Dec 2026 12:00:00 +0300</pubDate></item></channel></rss>",
+              "headers": {
+                "etag": "\"6\""
+              }
+            }
+          }
+        },
+        {
+          "now": "2026-12-07T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/7-0",
+              "published_at": "2026-12-07T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-1",
+              "published_at": "2026-12-07T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-2",
+              "published_at": "2026-12-05T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-3",
+              "published_at": "2026-12-04T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><head><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/rss.xml\"></head></html>",
+              "headers": {}
+            },
+            "/rss.xml": {
+              "body": "<rss><channel><item><title>Fixture article</title><link>https://fixture.example/news/7-0</link><pubDate>Mon, 07 Dec 2026 19:30:00 +0300</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/7-1</link><pubDate>Mon, 07 Dec 2026 10:00:00 +0300</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/7-2</link><pubDate>Sat, 05 Dec 2026 20:00:00 +0300</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/7-3</link><pubDate>Fri, 04 Dec 2026 12:00:00 +0300</pubDate></item></channel></rss>",
+              "headers": {
+                "etag": "\"7\""
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "source_limit",
+      "origin": "https://fixture.example/",
+      "limits": {
+        "max_requests": 80,
+        "max_total_bytes": 33554432,
+        "max_elapsed_seconds": 20,
+        "max_source_documents": 2
+      },
+      "days": [
+        {
+          "now": "2026-12-05T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/5-0",
+              "published_at": "2026-12-05T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-1",
+              "published_at": "2026-12-05T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-2",
+              "published_at": "2026-12-03T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-3",
+              "published_at": "2026-12-02T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\nSitemap: https://fixture.example/sitemap.xml\n"
+            },
+            "/": {
+              "body": "<html><body>News</body></html>"
+            },
+            "/sitemap.xml": {
+              "body": "<sitemapindex><sitemap><loc>https://fixture.example/news-a.xml</loc></sitemap><sitemap><loc>https://fixture.example/branch.xml</loc></sitemap></sitemapindex>",
+              "headers": {
+                "etag": "\"5\""
+              }
+            },
+            "/branch.xml": {
+              "body": "<sitemapindex><sitemap><loc>https://fixture.example/news-b.xml</loc></sitemap></sitemapindex>",
+              "headers": {}
+            },
+            "/news-a.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/5-0</loc><news:news><news:publication_date>2026-12-05T16:30:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/5-1</loc><news:news><news:publication_date>2026-12-05T07:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            },
+            "/news-b.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/5-2</loc><news:news><news:publication_date>2026-12-03T17:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/5-3</loc><news:news><news:publication_date>2026-12-02T09:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            }
+          }
+        },
+        {
+          "now": "2026-12-06T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/6-0",
+              "published_at": "2026-12-06T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-1",
+              "published_at": "2026-12-06T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-2",
+              "published_at": "2026-12-04T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-3",
+              "published_at": "2026-12-03T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\nSitemap: https://fixture.example/sitemap.xml\n"
+            },
+            "/": {
+              "body": "<html><body>News</body></html>"
+            },
+            "/sitemap.xml": {
+              "body": "<sitemapindex><sitemap><loc>https://fixture.example/news-a.xml</loc></sitemap><sitemap><loc>https://fixture.example/branch.xml</loc></sitemap></sitemapindex>",
+              "headers": {
+                "etag": "\"6\""
+              }
+            },
+            "/branch.xml": {
+              "body": "<sitemapindex><sitemap><loc>https://fixture.example/news-b.xml</loc></sitemap></sitemapindex>",
+              "headers": {}
+            },
+            "/news-a.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/6-0</loc><news:news><news:publication_date>2026-12-06T16:30:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/6-1</loc><news:news><news:publication_date>2026-12-06T07:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            },
+            "/news-b.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/6-2</loc><news:news><news:publication_date>2026-12-04T17:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/6-3</loc><news:news><news:publication_date>2026-12-03T09:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            }
+          }
+        },
+        {
+          "now": "2026-12-07T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/7-0",
+              "published_at": "2026-12-07T16:30:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-1",
+              "published_at": "2026-12-07T07:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-2",
+              "published_at": "2026-12-05T17:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-3",
+              "published_at": "2026-12-04T09:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\nSitemap: https://fixture.example/sitemap.xml\n"
+            },
+            "/": {
+              "body": "<html><body>News</body></html>"
+            },
+            "/sitemap.xml": {
+              "body": "<sitemapindex><sitemap><loc>https://fixture.example/news-a.xml</loc></sitemap><sitemap><loc>https://fixture.example/branch.xml</loc></sitemap></sitemapindex>",
+              "headers": {
+                "etag": "\"7\""
+              }
+            },
+            "/branch.xml": {
+              "body": "<sitemapindex><sitemap><loc>https://fixture.example/news-b.xml</loc></sitemap></sitemapindex>",
+              "headers": {}
+            },
+            "/news-a.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/7-0</loc><news:news><news:publication_date>2026-12-07T16:30:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/7-1</loc><news:news><news:publication_date>2026-12-07T07:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            },
+            "/news-b.xml": {
+              "body": "<urlset xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"><url><loc>https://fixture.example/news/7-2</loc><news:news><news:publication_date>2026-12-05T17:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url><url><loc>https://fixture.example/news/7-3</loc><news:news><news:publication_date>2026-12-04T09:00:00Z</news:publication_date><news:title>Fixture article</news:title></news:news></url></urlset>",
+              "headers": {}
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "quiet",
+      "origin": "https://fixture.example/",
+      "limits": {
+        "max_requests": 80,
+        "max_total_bytes": 33554432,
+        "max_elapsed_seconds": 20,
+        "max_source_documents": 40
+      },
+      "days": [
+        {
+          "now": "2026-12-05T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/5-0",
+              "published_at": "2026-12-02T09:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/5-1",
+              "published_at": "2026-12-01T13:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><head><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/rss.xml\"></head></html>",
+              "headers": {}
+            },
+            "/rss.xml": {
+              "body": "<rss><channel><item><title>Fixture article</title><link>https://fixture.example/news/5-0</link><pubDate>Wed, 02 Dec 2026 09:00:00 GMT</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/5-1</link><pubDate>Tue, 01 Dec 2026 13:00:00 GMT</pubDate></item></channel></rss>",
+              "headers": {
+                "etag": "\"5\""
+              }
+            }
+          }
+        },
+        {
+          "now": "2026-12-06T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/6-0",
+              "published_at": "2026-12-03T09:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/6-1",
+              "published_at": "2026-12-02T13:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><head><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/rss.xml\"></head></html>",
+              "headers": {}
+            },
+            "/rss.xml": {
+              "body": "<rss><channel><item><title>Fixture article</title><link>https://fixture.example/news/6-0</link><pubDate>Thu, 03 Dec 2026 09:00:00 GMT</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/6-1</link><pubDate>Wed, 02 Dec 2026 13:00:00 GMT</pubDate></item></channel></rss>",
+              "headers": {
+                "etag": "\"6\""
+              }
+            }
+          }
+        },
+        {
+          "now": "2026-12-07T17:00:00.000Z",
+          "truth": [
+            {
+              "url": "https://fixture.example/news/7-0",
+              "published_at": "2026-12-04T09:00:00Z"
+            },
+            {
+              "url": "https://fixture.example/news/7-1",
+              "published_at": "2026-12-03T13:00:00Z"
+            }
+          ],
+          "responses": {
+            "/robots.txt": {
+              "body": "User-agent: *\nAllow: /\n"
+            },
+            "/": {
+              "body": "<html><head><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/rss.xml\"></head></html>",
+              "headers": {}
+            },
+            "/rss.xml": {
+              "body": "<rss><channel><item><title>Fixture article</title><link>https://fixture.example/news/7-0</link><pubDate>Fri, 04 Dec 2026 09:00:00 GMT</pubDate></item><item><title>Fixture article</title><link>https://fixture.example/news/7-1</link><pubDate>Thu, 03 Dec 2026 13:00:00 GMT</pubDate></item></channel></rss>",
+              "headers": {
+                "etag": "\"7\""
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

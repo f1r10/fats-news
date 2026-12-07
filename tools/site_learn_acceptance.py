@@ -34,12 +34,19 @@ async def check_site(target,hours,*,path,now=None,transport=None,max_seconds=5.0
         transport=transport,pacing=pacing,article_budget=proof.get("article_budget"))
     evidence=assessment(reference,candidate,hours,now)
     row.update(evidence)
+    # Count a timestamp disagreement as a missed exact observation, not a match.
+    from fats_news.brain.site_learning import confirmed_map
+    reference_map=confirmed_map(reference,hours,now)
+    candidate_map=confirmed_map(candidate,hours,now)
+    exact={u for u,stamp in reference_map.items() if candidate_map.get(u)==stamp}
+    row["exact_publication_matches"]=len(exact)
+    row["exact_publication_recall"]=len(exact)/len(reference_map) if reference_map else None
     row.update(status=result.report.status,live_horizon_support=horizon,
         http_requests=result.report.metrics.http_requests,
         duration_ms=round(result.report.metrics.duration_ms,2),warnings=result.report.errors[:20])
     checks={"reference_usable":evidence["reference_usable"],
         "audit_passed":evidence["audit_passed"],
-        "observed_recall_at_least_99_percent":(evidence["observed_recall"] or 0)>=.99,
+        "observed_recall_at_least_99_percent":(row["exact_publication_recall"] or 0)>=.99,
         "no_date_conflicts":evidence["date_conflicts"]==0,
         "no_live_publication_conflicts":not any(relevant_conflict(a,hours,now) for a in result.report.articles),
         "no_reference_publication_conflicts":evidence["reference_unresolved_conflicts"]==0,

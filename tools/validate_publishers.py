@@ -271,7 +271,11 @@ def summary(db, queue, hours):
             'confirmed_url_count_sum': sum(r[2] for r in rows),
             'brain_saved_count': sum(r[8] for r in rows),
             'statuses': counts, 'all_publishers_returned_confirmed_urls': len(rows) == len(keys) and all(r[2] > 0 for r in rows),
-            'complete_publisher_coverage_proven': False}
+            'complete_publisher_coverage_proven': False,
+            'p50_ms': statistics.median([r[6] for r in rows]) if rows else None,
+            'p95_ms': statistics.quantiles([r[6] for r in rows],n=20,method='inclusive')[18] if len(rows)>1 else (rows[0][6] if rows else None),
+            'http_requests':sum(r[7] for r in rows),
+            'incomplete_publishers':sum(r[4] for r in rows)}
 
 
 def main(argv=None):
