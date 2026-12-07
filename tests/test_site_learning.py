@@ -1001,8 +1001,9 @@ async def test_browser_learning_replays_only_public_observed_structured_source(s
     from fats_news.discovery.homepage import AccessPolicy
     from datetime import timedelta
     endpoint=ROOT+"latest.json"
-    rows=[{"url":ROOT+"news/rendered","publishedAt":int((NOW-timedelta(minutes=5)).timestamp()*1000),
-           "title":"Rendered news"}]
+    # Generic JSON inference requires at least three distinct article records.
+    rows=[{"url":ROOT+f"news/rendered-{i}","publishedAt":int((NOW-timedelta(minutes=5+i)).timestamp()*1000),
+           "title":f"Rendered news {i}"} for i in range(3)]
     payload=json.dumps(rows).encode()
     calls=[]
     async def renderer(*a,**kw):
@@ -1026,4 +1027,4 @@ async def test_browser_learning_replays_only_public_observed_structured_source(s
     else:
         assert out.browser_status=="browser_results" and not out.browser_only
         assert endpoint in calls and endpoint in out.source_articles
-        assert len(confirmed_map(out,24,NOW))==1
+        assert len(confirmed_map(out,24,NOW))==3
