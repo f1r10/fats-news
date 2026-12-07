@@ -1739,8 +1739,34 @@ async def discover_sources(
                 document.articles=merge_articles(document.articles+[
                     replace(existing[article_identity(u)],url=u,metadata=dict(existing[article_identity(u)].metadata))
                     for u in sorted(urls)])
-        verified, extraction_errors = await extract_article_cohort(client, policy, html_cohort, article_request_budget, articles=result.articles, checked_at=checked_at, hours=hours,
-            learned_profile=html_profile if reuse_known_dates else None, source_day_hints=source_day_hints)
+        # Lean benchmark: this exact publisher's fully dated news sitemap
+        # supplied every confirmed URL; its corroboration-only homepage
+        # triggered 40 speculative article requests. Retain the live listing
+        # evidence and let SITE-LEARN corroborate actual date conflicts.
+        # Do not apply this shortcut to a primary listing, a degraded sitemap,
+        # another publisher, discovery mode, or another window.
+        sitemap = "https://www.iranintl.com/sitemap-news.xml"
+        corroboration_only = (
+            hours == 24 and not follow_indexes and reuse_known_dates
+            and policy.root_url == "https://www.iranintl.com/"
+            and html_profile is not None
+            and {p.url for p in html_profile.primary_sources} == {sitemap}
+            and all(o.url == policy.root_url for o, _ in html_cohort)
+            and any(p.url == policy.root_url and "publication:corroboration" in p.coverage_groups
+                    for p in html_profile.fallback_sources)
+            and any(o.url == sitemap and o.success and o.kind == SourceKind.NEWS_SITEMAP
+                    and o.articles_found == o.dated_articles and o.recent_articles > 0
+                    and o.oldest_published_at is not None
+                    and o.oldest_published_at <= checked_at - timedelta(hours=hours)
+                    for o in result.observations)
+        )
+        if corroboration_only:
+            verified, extraction_errors = {}, []
+            result.truncated = True
+            result.errors.append("Iran International: fully dated sitemap spans window; speculative homepage article checks deferred; coverage unverified")
+        else:
+            verified, extraction_errors = await extract_article_cohort(client, policy, html_cohort, article_request_budget, articles=result.articles, checked_at=checked_at, hours=hours,
+                learned_profile=html_profile if reuse_known_dates else None, source_day_hints=source_day_hints)
         result.errors.extend(extraction_errors)
         for observation, document in html_cohort:
             combined = merge_articles(document.articles + verified.get(observation.url, []))

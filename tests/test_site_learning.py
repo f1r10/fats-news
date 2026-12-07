@@ -1028,3 +1028,48 @@ async def test_browser_learning_replays_only_public_observed_structured_source(s
         assert out.browser_status=="browser_results" and not out.browser_only
         assert endpoint in calls and endpoint in out.source_articles
         assert len(confirmed_map(out,24,NOW))==3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host,full_horizon,primary_listing,expect_article", [
+    ("www.iranintl.com",True,False,False),
+    ("www.iranintl.com",False,False,True),
+    ("www.iranintl.com",True,True,True),
+    ("publisher.example.com",True,False,True),
+])
+async def test_iranintl_only_defers_speculative_corroboration_listing_checks(host,full_horizon,primary_listing,expect_article):
+    from fats_news.brain.models import SiteProfile, SourcePlan, PlanRole
+    from fats_news.core.models import SourceKind
+    from fats_news.discovery.sources import discover_sources
+    from fats_news.discovery.homepage import AccessPolicy
+    from fats_news.core.client import HTTPClient
+    root="https://"+host+"/"
+    sitemap=root+"sitemap-news.xml"
+    recent=root+"202612060001"
+    older=root+"202612050002"
+    candidate=root+"202612060003"
+    date="2026-12-05T12:00:00Z" if full_horizon else "2026-12-06T12:00:00Z"
+    xml='<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">'+''.join(
+        f'<url><loc>{url}</loc><news:news><news:publication_date>{stamp}</news:publication_date><news:title>News</news:title></news:news></url>'
+        for url,stamp in [(recent,"2026-12-06T16:30:00Z"),(older,date)])+'</urlset>'
+    calls=[]
+    def handler(req):
+        url=str(req.url); calls.append(url)
+        if url==sitemap:
+            return httpx.Response(200,text=xml,headers={"content-type":"application/xml"})
+        if url==root:
+            return httpx.Response(200,text=f'<html><body><a href="{candidate}">Another possible news article</a></body></html>',headers={"content-type":"text/html"})
+        assert url==candidate
+        return httpx.Response(200,text='<html><head><meta property="og:type" content="article"><meta property="article:published_time" content="2026-12-06T16:45:00Z"></head><body><h1>Story</h1></body></html>',headers={"content-type":"text/html"})
+    profile=SiteProfile(root,learned_window_hours=24,sources=(
+        SourcePlan(sitemap,SourceKind.NEWS_SITEMAP,"news_sitemap"),
+        SourcePlan(root,SourceKind.HTML_LISTING,"html_listing",
+            role=PlanRole.PRIMARY if primary_listing else PlanRole.FALLBACK,
+            coverage_groups=("publication:corroboration",))))
+    async with HTTPClient(transport=httpx.MockTransport(handler),retries=0) as client:
+        out=await discover_sources(client,[sitemap,root],AccessPolicy(root,allowed=True),
+            hours=24,now=NOW,follow_indexes=False,html_profile=profile,reuse_known_dates=True)
+    assert recent in {r.url for r in out.articles if r.published_at is not None}
+    assert (candidate in calls)==expect_article
+    if not expect_article:
+        assert out.truncated and any("speculative homepage" in x for x in out.errors)

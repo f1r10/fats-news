@@ -500,3 +500,15 @@ async def test_day_only_sitemap_budget_checks_recent_day_first():
             ArticleRequestBudget(1), checked_at=DATE, hours=24)
     assert requested == [recent]
     assert rows[obs.url][0].published_at == DATE
+
+
+def test_tasnim_banner_redirect_filter_does_not_change_other_publishers():
+    from fats_news.discovery.article_candidates import is_candidate, rank_candidates
+    from fats_news.brain.models import SiteProfile
+    for host in ("tasnimnews.ir","www.tasnimnews.ir"):
+        root="https://"+host+"/"
+        assert not is_candidate(root+"ads/redirect/2339",root)
+        news=root+"fa/news/2026/12/07/123/story"
+        assert rank_candidates([root+"ads/redirect/2339",news],SiteProfile(root))==[news]
+    root="https://publisher.example.com/"
+    assert is_candidate(root+"ads/redirect/2339",root)

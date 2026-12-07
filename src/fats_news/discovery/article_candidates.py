@@ -49,6 +49,10 @@ def is_candidate(url, origin):
             return False
 
         path = urlsplit(url).path.lower()
+        # Observed Tasnim banner redirect endpoints are not news articles.
+        if (urlsplit(origin).hostname in ("tasnimnews.ir", "www.tasnimnews.ir")
+                and path.startswith("/ads/redirect/")):
+            return False
 
     except ValueError:
         return False
