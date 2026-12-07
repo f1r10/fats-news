@@ -175,11 +175,34 @@ def has_repeated_headline_links(body, base_url):
     return False
 
 
+def publication_day_hints(articles, base_url):
+    """Explicit day-only publication fields are ranking hints, never dates."""
+    from datetime import date
+    days = {}
+    for article in articles:
+        raw = article.metadata.get("publication_raw")
+        if (article.published_at is not None or article.metadata.get("publication_conflict")
+                or not article.metadata.get("publication_field")
+                or not isinstance(raw, str) or len(raw) != 10):
+            continue
+        try:
+            day = date.fromisoformat(raw)
+        except ValueError:
+            continue
+        if day.isoformat() != raw:
+            continue
+        url = normalize_candidate(article.url, base_url)
+        if url:
+            days.setdefault(url, set()).add(day)
+    return {url: next(iter(values)) for url, values in days.items() if len(values) == 1}
+
+
 def rank_candidates(
     urls,
     profile: SiteProfile,
     *,
     lastmods=None,
+    publication_days=None,
     limit=40,
     checked_at=None,
     hours=24,
@@ -196,6 +219,7 @@ def rank_candidates(
         raise ValueError("Invalid candidate budget")
 
     lastmods = lastmods or {}
+    publication_days = publication_days or {}
 
     candidates = {}
 
@@ -253,6 +277,28 @@ def rank_candidates(
         earliest = (checked_at - timedelta(hours=hours)).date() - timedelta(days=1)
         return 1 if earliest <= stamp <= today + timedelta(days=1) else -1
 
+    def publication_day_recency(url):
+        # Prefer candidates whose explicit publication day overlaps the
+        # requested window. Unknown timezone/day precision cannot establish
+        # inclusion or exclusion, so even old hints remain eligible.
+        if hours != 24 or checked_at is None or checked_at.utcoffset() is None:
+            return 0
+        if profile.publication_calendar not in (None, "gregorian"):
+            return 0
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        day = publication_days.get(url)
+        if day is None:
+            return 0
+        now = checked_at
+        if profile.publication_timezone:
+            try:
+                now = checked_at.astimezone(ZoneInfo(profile.publication_timezone))
+            except (ValueError, ZoneInfoNotFoundError):
+                return 0
+        cutoff = (checked_at - timedelta(hours=hours)).astimezone(now.tzinfo)
+        return 1 if cutoff.date() <= day <= now.date() else -1
+
     scored = [
         (
             url,
@@ -265,6 +311,7 @@ def rank_candidates(
             modification_time(url),
             candidates[url],
             path_recency(url),
+            publication_day_recency(url),
         )
 
         for url in candidates
@@ -273,13 +320,13 @@ def rank_candidates(
     matched = sorted(
         (item for item in scored if item[1] > 0),
 
-        key=lambda item: (-item[4], -item[2], -item[1], item[3], item[0]),
+        key=lambda item: (-item[5], -item[4], -item[2], -item[1], item[3], item[0]),
     )
 
     unmatched = sorted(
         (item for item in scored if item[1] == 0),
 
-        key=lambda item: (-item[4], -item[2], item[3], item[0]),
+        key=lambda item: (-item[5], -item[4], -item[2], item[3], item[0]),
     )
 
     def diversified(items, count):

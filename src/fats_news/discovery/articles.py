@@ -275,7 +275,7 @@ async def resolve_publication_conflicts(client, policy, profile, articles, *, ch
     return resolved, errors
 
 
-async def extract_article_cohort(client, policy, cohort, budget, *, articles=(), checked_at=None, hours=24, max_slots=None, learned_profile=None):
+async def extract_article_cohort(client, policy, cohort, budget, *, articles=(), checked_at=None, hours=24, max_slots=None, learned_profile=None, source_day_hints=None):
     """Select once across live listings. No historical article cache.
 
     Round-robin source queues, deduplicated before spending request slots.
@@ -284,7 +284,7 @@ async def extract_article_cohort(client, policy, cohort, budget, *, articles=(),
     slots from short/overlapping queues. Attribution includes all advertisers.
     """
     from collections import deque
-    from fats_news.discovery.article_candidates import normalize_candidate
+    from fats_news.discovery.article_candidates import normalize_candidate, publication_day_hints
     baseline = learned_profile or SiteProfile(site_url=policy.root_url)
     if budget.remaining <= 0:
         return {}, []
@@ -315,7 +315,10 @@ async def extract_article_cohort(client, policy, cohort, budget, *, articles=(),
         pending = {u: None for raw in [a.url for a in doc.articles if a.published_at is None or a.metadata.get("metadata_cache")] + doc.links
                    if (u := normalize_candidate(raw, policy.root_url)) and u not in dated and policy.permits(u)}
         membership[observation.url] = pending
-        ranked = rank_candidates((u for u in pending if u not in budget.seen), baseline, lastmods=doc.lastmods, limit=slots, checked_at=checked_at, hours=hours)
+        days = (source_day_hints.get(observation.url, {}) if source_day_hints is not None
+                else publication_day_hints(doc.articles, policy.root_url)) if hours == 24 else {}
+        ranked = rank_candidates((u for u in pending if u not in budget.seen), baseline,
+            lastmods=doc.lastmods, publication_days=days, limit=slots, checked_at=checked_at, hours=hours)
         queues.append(deque(ranked))
     selected = []
     seen = set(budget.seen)

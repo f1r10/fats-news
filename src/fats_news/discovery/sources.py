@@ -1707,6 +1707,11 @@ async def discover_sources(
     if html_cohort and article_request_budget is not None and not client.resource_limited and not client.access_blocked(policy.root_url) and not client.rate_limited(policy.root_url) and not client.server_blocked(policy.root_url):
         from fats_news.discovery.articles import extract_article_cohort
         from fats_news.parsers.merge import merge_articles
+        from fats_news.discovery.article_candidates import publication_day_hints
+        # Capture the current source's day-only evidence before cached or
+        # live full timestamps replace metadata in the candidate records.
+        source_day_hints = {o.url: publication_day_hints(d.articles, policy.root_url)
+                            for o, d in html_cohort} if hours == 24 else {}
         if reuse_known_dates:
             from fats_news.discovery.article_candidates import normalize_candidate
             from dataclasses import replace
@@ -1733,7 +1738,7 @@ async def discover_sources(
                     replace(existing[article_identity(u)],url=u,metadata=dict(existing[article_identity(u)].metadata))
                     for u in sorted(urls)])
         verified, extraction_errors = await extract_article_cohort(client, policy, html_cohort, article_request_budget, articles=result.articles, checked_at=checked_at, hours=hours,
-            learned_profile=html_profile if reuse_known_dates else None)
+            learned_profile=html_profile if reuse_known_dates else None, source_day_hints=source_day_hints)
         result.errors.extend(extraction_errors)
         for observation, document in html_cohort:
             combined = merge_articles(document.articles + verified.get(observation.url, []))

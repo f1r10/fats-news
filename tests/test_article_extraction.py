@@ -460,3 +460,43 @@ def test_learned_listing_excludes_pure_navigation_but_preserves_article_evidence
     assert broad - learned == {ROOT + "category", ROOT + "privacy"}
     assert learned == {ROOT + "news/1", ROOT + "new-section/story", ROOT + "also-in-main"}
     assert set(extract_html_links(body, ROOT, learned_profile=SiteProfile(site_url=ROOT))) == broad
+
+
+def test_day_only_publication_hints_prioritize_verification_without_certification():
+    from fats_news.core.models import Article
+    from fats_news.discovery.article_candidates import publication_day_hints
+    old, recent, unknown = (ROOT + "news/" + x for x in ("old", "recent", "unknown"))
+    def row(url, raw):
+        return Article(url, metadata={"publication_field": "news:publication_date", "publication_raw": raw})
+    rows = [row(old, "2026-12-01"), row(recent, "2026-12-04"), row(unknown, "bad")]
+    hints = publication_day_hints(rows, ROOT)
+    assert rank_candidates([old, unknown, recent], SiteProfile(site_url=ROOT), limit=3,
+                           checked_at=DATE, publication_days=hints) == [recent, unknown, old]
+    assert all(a.published_at is None for a in rows)
+    assert rank_candidates([old, recent], SiteProfile(site_url=ROOT), limit=1,
+                           checked_at=DATE, hours=72, publication_days=hints) == [old]
+    assert recent not in publication_day_hints(rows + [row(recent, "2026-12-03")], ROOT)
+
+
+@pytest.mark.asyncio
+async def test_day_only_sitemap_budget_checks_recent_day_first():
+    from fats_news.core.models import Article, SourceKind
+    from fats_news.discovery.articles import extract_article_cohort
+    from fats_news.discovery.sources import SourceObservation
+    from fats_news.parsers.registry import ParsedDocument
+    old, recent = ROOT + "news/old", ROOT + "news/recent"
+    def row(url, raw):
+        return Article(url, metadata={"publication_field": "news:publication_date", "publication_raw": raw})
+    doc = ParsedDocument(kind=SourceKind.NEWS_SITEMAP,
+        articles=[row(old, "2026-12-01"), row(recent, "2026-12-04")])
+    requested = []
+    def handler(req):
+        requested.append(str(req.url))
+        return httpx.Response(200, content=page(news_node()))
+    policy = AccessPolicy(root_url=ROOT, allowed=True)
+    obs = SourceObservation(url=ROOT + "news.xml")
+    async with HTTPClient(transport=httpx.MockTransport(handler)) as client:
+        rows, _ = await extract_article_cohort(client, policy, [(obs, doc)],
+            ArticleRequestBudget(1), checked_at=DATE, hours=24)
+    assert requested == [recent]
+    assert rows[obs.url][0].published_at == DATE
