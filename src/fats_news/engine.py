@@ -166,6 +166,7 @@ def combine_discoveries(
 
         combined.truncated |= result.truncated
         combined.pagination_incomplete |= result.pagination_incomplete
+        combined.split_inventory_used |= result.split_inventory_used
         combined.authorized_source_roots = tuple(sorted(set(
             combined.authorized_source_roots + result.authorized_source_roots
         )))
@@ -854,9 +855,13 @@ class NewsEngine:
                     follow_indexes=False,
                     html_profile=previous,
                     expand_inventory_urls=plan.rolling_inventory_urls,
+                    split_inventory=(plan.mode==ScanMode.FAST and not force_audit
+                        and os.getenv("FAST_NEWS_SPLIT_LEARNED_INVENTORY")=="1"),
                 )
 
                 client.source_snapshot_cache=None
+                if candidate.split_inventory_used:
+                    report.diagnostic_counts["split_inventory_used"]=1
                 if snapshot_cache is not None:
                     report.diagnostic_counts["source_snapshot_hits"]=snapshot_cache.hits
                     report.diagnostic_counts["source_snapshot_errors"]=snapshot_cache.errors
