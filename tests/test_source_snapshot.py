@@ -46,7 +46,8 @@ async def test_revalidation_and_current_window(tmp_path,validator):
     assert classify_articles(after.articles,hours=1,now=NOW+timedelta(minutes=40))[0].date_status.value=="OUT_OF_RANGE"
 
 @pytest.mark.asyncio
-async def test_changed_etag_and_access_restriction_never_hide_failure(tmp_path):
+@pytest.mark.parametrize('blocked_status',[403,429])
+async def test_changed_etag_and_access_restriction_never_hide_failure(tmp_path,blocked_status):
     path=tmp_path/"snapshots.sqlite3"
     phase=1
     def handler(req):
@@ -57,7 +58,7 @@ async def test_changed_etag_and_access_restriction_never_hide_failure(tmp_path):
         assert req.headers["if-none-match"]==('"v1"' if phase==2 else '"v2"')
         if phase==2:
             return httpx.Response(200,text=body(NOW+timedelta(minutes=20)),headers={"etag":'"v2"'})
-        return httpx.Response(429,headers={"Retry-After":"120"})
+        return httpx.Response(blocked_status,headers={"Retry-After":"120"})
     await scan(path,NOW,handler)
     phase=2
     got,_,cache=await scan(path,NOW+timedelta(minutes=20),handler)
@@ -90,3 +91,39 @@ async def test_policy_change_invalidates_scope(tmp_path):
     changed=True
     _,_,cache=await scan(path,NOW+timedelta(minutes=1),handler)
     assert cache.hits==0
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change",["timezone","parser"])
+async def test_publication_or_parser_change_invalidates_scope(tmp_path,monkeypatch,change):
+    from fats_news.discovery import source_snapshot
+    def handler(req):
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\\nAllow: /")
+        assert "if-none-match" not in req.headers
+        return httpx.Response(200,text=body(NOW),headers={"etag":'"v1"'})
+    path=tmp_path/"snapshots.sqlite3"
+    await scan(path,NOW,handler)
+    if change=="timezone":
+        monkeypatch.setenv("FAST_NEWS_SITE_TIMEZONES",'{"snapshot.example":"Asia/Baku"}')
+    else:
+        monkeypatch.setattr(source_snapshot,"parser_fingerprint",lambda:"new-version")
+    _,_,cache=await scan(path,NOW+timedelta(minutes=1),handler)
+    assert cache.hits==0
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind",["atom","index"])
+async def test_other_structured_snapshots(tmp_path,kind):
+    xml=(f'<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>{ROOT}news/1</id><link href="{ROOT}news/1"/><published>{NOW.isoformat()}</published><title>News</title></entry></feed>' if kind=="atom" else f'<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap><loc>{ROOT}news.xml</loc><lastmod>{NOW.isoformat()}</lastmod></sitemap></sitemapindex>')
+    def handler(req):
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\\nAllow: /")
+        if req.headers.get("if-none-match")=='"v1"':
+            return httpx.Response(304,headers={"etag":'"v1"'})
+        return httpx.Response(200,text=xml,headers={"etag":'"v1"'})
+    path=tmp_path/"snapshots.sqlite3"
+    old,m1,_=await scan(path,NOW,handler)
+    new,m2,cache=await scan(path,NOW,handler)
+    assert cache.hits==1 and m2.downloaded_bytes<m1.downloaded_bytes
+    assert [(a.url,a.published_at) for a in old.articles]==[(a.url,a.published_at) for a in new.articles]
+    assert len(new.articles)==(1 if kind=="atom" else 0)
+    assert old.edges==new.edges

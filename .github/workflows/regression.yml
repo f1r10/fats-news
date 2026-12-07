@@ -19,7 +19,7 @@ jobs:
       - run: uv sync --locked --group dev
       - run: uv run --locked python -m compileall -q src tools
       - run: uv run --locked pytest -q
-      - run: uv run --locked pytest -q -s tests/test_source_scheduling.py
+      - run: uv run --locked pytest -q -s tests/test_source_scheduling.py tests/test_source_snapshot.py tests/test_offline_replay.py tests/test_observation_outcomes.py
       - name: Replay same fixtures on audited base and current revision
         run: |
           ROOT="$PWD"

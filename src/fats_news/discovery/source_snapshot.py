@@ -40,10 +40,17 @@ def parser_fingerprint():
     # Invalidate on parser implementation changes, not just a hand-maintained
     # parser version number. Package modules are ordinary source files.
     from fats_news.parsers import registry
-    paths=sorted(Path(registry.__file__).parent.glob("*.py"))
+    from fats_news.core import publication_context
+    from importlib.metadata import version,PackageNotFoundError
+    paths=sorted(Path(registry.__file__).parent.glob("*.py"))+[Path(publication_context.__file__)]
     digest=sha256(b"source-snapshot-v1")
     for p in paths:
         digest.update(p.name.encode());digest.update(p.read_bytes())
+    for name in ("lxml","python-dateutil","persiantools","tzdata"):
+        try:
+            digest.update(f"{name}:{version(name)}".encode())
+        except PackageNotFoundError:
+            digest.update(f"{name}:absent".encode())
     return digest.hexdigest()
 
 

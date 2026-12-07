@@ -366,15 +366,21 @@ def replay_gate(base,current):
     after={key(r):r for r in current["rows"]}
     if before.keys()!=after.keys():
         raise ValueError("Different replay row sets")
+    def false_pairs(r):
+        return {(u,r['confirmed_publications'][u]) for u in r['false_confirmations']}
     regressions=[]
     for k,r in after.items():
         old=before[k]
         if (old["limits"]!=r["limits"] or old["reference_publications"]!=r["reference_publications"]
                 or set(r["missing_exact_urls"])-set(old["missing_exact_urls"])
-                or set(r["false_confirmations"])-set(old["false_confirmations"])):
+                or false_pairs(r)-false_pairs(old)):
             regressions.append(k)
     warm=[r for r in current["rows"] if r["phase"]=="learned_cached"]
     uncached=[r for r in current["rows"] if r["phase"]=="learned_uncached"]
+    for r in warm:
+        old=after[(*key(r)[:3],'learned_uncached')]
+        if (set(r['missing_exact_urls'])-set(old['missing_exact_urls']) or false_pairs(r)-false_pairs(old)):
+            regressions.append((*key(r),'cache_vs_uncached'))
     savings=sum(r["measurement"]["decoded_bytes"] for r in uncached)-sum(r["measurement"]["decoded_bytes"] for r in warm)
     hits=sum(r["measurement"]["diagnostic_counts"].get("source_snapshot_hits",0) for r in warm)
     return {"regressions":regressions,"snapshot_hits":hits,"saved_decoded_bytes":savings,
