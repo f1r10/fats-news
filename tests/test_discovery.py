@@ -371,3 +371,36 @@ async def test_source_budget_is_enforced():
     assert result.errors
 
     assert len(result.executed_urls) == 1
+
+
+@pytest.mark.asyncio
+async def test_plain_rss_directory_recognizes_advertised_category_feed_controls():
+    calls=[]
+    def handler(req):
+        calls.append(req.url.path)
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nDisallow: /rss/feed/99/")
+        if req.url.path=="/":
+            return httpx.Response(200,text='<html><body><a href="/rss">خدمة RSS</a></body></html>')
+        assert req.url.path=="/rss"
+        return httpx.Response(200,text='<html><body><a href="/rssfeed/25/news">News</a><button data-url="/rss/feed/35/egypt">Egypt</button><button data-url="/rss/feed/99/private">Private</button><button data-url="https://other.example/rss/feed/5/other">Other</button></body></html>')
+    async with HTTPClient(transport=httpx.MockTransport(handler)) as client:
+        result=await discover_homepage(client,ROOT)
+    assert set(result.feed_urls)=={ROOT+"rssfeed/25/news",ROOT+"rss/feed/35/egypt"}
+    assert ROOT+"rss" not in result.candidate_urls
+    assert calls==["/robots.txt","/","/rss"]
+
+
+@pytest.mark.asyncio
+async def test_deep_directory_can_keep_more_than_32_advertised_category_feeds():
+    def handler(req):
+        if req.url.path=="/robots.txt":
+            return httpx.Response(200,text="User-agent: *\nAllow: /")
+        if req.url.path=="/":
+            return httpx.Response(200,text='<html><a href="/rss">RSS</a></html>')
+        assert req.url.path=="/rss"
+        return httpx.Response(200,text="<html>"+"".join(f'<a href="/rss/feed/{i}/category">Feed</a>' for i in range(49))+"</html>")
+    async with HTTPClient(transport=httpx.MockTransport(handler)) as client:
+        result=await discover_homepage(client,ROOT,feed_directory_limit=64)
+    assert len(result.feed_urls)==49
+    assert ROOT+"rss/feed/48/category" in result.feed_urls

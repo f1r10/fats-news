@@ -117,6 +117,18 @@ def connect(path):
     db = sqlite3.connect(path, timeout=30)
     db.execute('PRAGMA journal_mode=WAL')
     db.execute(SCHEMA)
+    db.executescript('''CREATE TABLE IF NOT EXISTS benchmark_runs (
+        run_id TEXT PRIMARY KEY, started_at TEXT NOT NULL, commit_sha TEXT,
+        catalog_sha256 TEXT NOT NULL, settings_json TEXT NOT NULL, finished_at TEXT);
+        CREATE TABLE IF NOT EXISTS validation_history (
+        run_id TEXT NOT NULL, publisher TEXT NOT NULL, hours INTEGER NOT NULL,
+        row_json TEXT NOT NULL, PRIMARY KEY(run_id,publisher,hours));''')
+    # Additive migration; historical rows remain explicitly unclassified.
+    columns={row[1] for row in db.execute("PRAGMA table_info(validations)")}
+    if "observation_outcome" not in columns:
+        db.execute("ALTER TABLE validations ADD COLUMN observation_outcome TEXT")
+    if "observation_reasons" not in columns:
+        db.execute("ALTER TABLE validations ADD COLUMN observation_reasons TEXT")
     db.commit()
     return db
 
@@ -129,12 +141,15 @@ def reduce_report(url, hours, payload):
             sum(a.get('date_status') == 'UNKNOWN_DATE' for a in r['articles']),
             int(r['incomplete']), r['coverage_status'], float(m['duration_ms']),
             int(m['http_requests']), int(m['downloaded_bytes']),
-            int(payload.get('brain_saved', False)), len(r.get('errors', [])))
+            int(payload.get('brain_saved', False)), len(r.get('errors', [])),
+            r.get('observation_outcome') or ('news_found' if any(a.get('date_status')=='CONFIRMED' for a in r['articles']) else 'unknown_incomplete'),
+            json.dumps(r.get('observation_reasons',[r['status']])))
 
 
 def failure_row(url, hours, status, elapsed):
     return (catalog_key(url), hours, datetime.now(timezone.utc).isoformat(), status,
-            'UNKNOWN', 0, 0, 1, 'unverified', elapsed * 1000, 0, 0, 0, 1)
+            'UNKNOWN', 0, 0, 1, 'unverified', elapsed * 1000, 0, 0, 0, 1,
+            'unknown_incomplete',json.dumps([status]))
 
 
 def publication_values(article):
@@ -253,9 +268,30 @@ def scan_one(url, args):
         return failure_row(url, args.hours, 'cli_invalid_result', time.monotonic() - started)
 
 
-def record(db, row):
-    db.execute('INSERT OR REPLACE INTO validations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', row)
+def start_run(db, args, pending):
+    import hashlib
+    import uuid
+    run_id=uuid.uuid4().hex
+    try:
+        sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=Path(__file__).resolve().parents[1],text=True,stderr=subprocess.DEVNULL).strip()
+    except (OSError,subprocess.CalledProcessError):
+        sha=None
+    settings={key:getattr(args,key) for key in ('hours','workers','max_requests','max_bytes','max_source_documents','max_seconds','learn','no_browser')}
+    settings['cache_mode']='eligible_learned' if args.learn and os.getenv('FAST_NEWS_DISABLE_SOURCE_CACHE')!='1' else 'disabled'
+    settings['pending_publishers']=[catalog_key(url) for url in pending]
+    settings['configuration_sha256']=hashlib.sha256(json.dumps({k:v for k,v in os.environ.items() if k.startswith('FAST_NEWS_')},sort_keys=True).encode()).hexdigest()
+    db.execute('INSERT INTO benchmark_runs VALUES (?,?,?,?,?,NULL)',(run_id,datetime.now(timezone.utc).isoformat(),sha,hashlib.sha256(args.catalog.read_bytes()).hexdigest(),json.dumps(settings)))
     db.commit()
+    return run_id
+
+
+def record(db, row, run_id=None):
+    if len(row)==14:
+        row=(*row,None,None)
+    with db:
+        db.execute('INSERT OR REPLACE INTO validations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', row)
+        if run_id is not None:
+            db.execute('INSERT INTO validation_history VALUES (?,?,?,?)',(run_id,row[0],row[1],json.dumps(row)))
 
 
 def summary(db, queue, hours):
@@ -264,14 +300,30 @@ def summary(db, queue, hours):
     counts = {}
     for row in rows:
         counts[row[1]] = counts.get(row[1], 0) + 1
-    return {'candidate_publishers': len(keys), 'attempted_publishers': len(rows),
+    from collections import Counter
+    outcomes=Counter()
+    unknown_reasons=Counter()
+    for publisher,confirmed,outcome,reasons,status in db.execute(
+            "SELECT publisher,confirmed,observation_outcome,observation_reasons,status FROM validations WHERE hours=?",(hours,)):
+        if publisher not in keys:
+            continue
+        outcome=outcome or ("news_found" if confirmed else "unknown_incomplete")
+        outcomes[outcome]+=1
+        if outcome=="unknown_incomplete":
+            unknown_reasons.update(json.loads(reasons) if reasons else [status,"historical_window_unverified"])
+    return {'observation_outcomes':dict(outcomes),'unknown_observation_reasons':dict(unknown_reasons),
+            'candidate_publishers': len(keys), 'attempted_publishers': len(rows),
             'publishers_with_confirmed_urls': sum(r[2] > 0 for r in rows),
             'publishers_without_confirmed_urls': sum(r[2] == 0 for r in rows),
             'publishers_remaining': len(keys) - len(rows),
             'confirmed_url_count_sum': sum(r[2] for r in rows),
             'brain_saved_count': sum(r[8] for r in rows),
             'statuses': counts, 'all_publishers_returned_confirmed_urls': len(rows) == len(keys) and all(r[2] > 0 for r in rows),
-            'complete_publisher_coverage_proven': False}
+            'complete_publisher_coverage_proven': False,
+            'p50_ms': statistics.median([r[6] for r in rows]) if rows else None,
+            'p95_ms': statistics.quantiles([r[6] for r in rows],n=20,method='inclusive')[18] if len(rows)>1 else (rows[0][6] if rows else None),
+            'http_requests':sum(r[7] for r in rows),
+            'incomplete_publishers':sum(r[4] for r in rows)}
 
 
 def main(argv=None):
@@ -319,6 +371,7 @@ def main(argv=None):
         db = connect(args.journal)
     except (OSError, ValueError, sqlite3.Error) as exc:
         p.error(str(exc))
+    run_id=None
     try:
         done = {r[0] for r in db.execute('SELECT publisher FROM validations WHERE hours=?', (args.hours,))}
         empty = {r[0] for r in db.execute('SELECT publisher,status FROM validations WHERE hours=? AND confirmed=0', (args.hours,))
@@ -329,6 +382,8 @@ def main(argv=None):
         if args.limit is not None:
             pending = pending[:args.limit]
         if not args.summary_only:
+            run_id=start_run(db,args,pending)
+            print(f'Run ID: {run_id}',flush=True)
             # Schedule at most one small group at a time; stop on interrupt
             # without silently submitting hundreds of further network jobs.
             print(f'Queued: {len(pending)}; already attempted: {len(done)}', flush=True)
@@ -337,14 +392,19 @@ def main(argv=None):
                     futures = {executor.submit(scan_one, url, args): url for url in pending[start:start + args.workers]}
                     for future in as_completed(futures):
                         row = future.result()
-                        record(db, row)
+                        record(db, row, run_id)
                         print(f'{row[0]} | {row[3]} | {row[5]} confirmed | {row[9]:.0f} ms | {row[10]} HTTP', flush=True)
         out = summary(db, queue, args.hours)
+        if run_id:
+            out['run_id']=run_id
         print(json.dumps(out, indent=2), flush=True)
         if args.baseline_journal:
             print(json.dumps({'comparison': compare_journal(db, args.baseline_journal, queue, args.hours)}, indent=2), flush=True)
         return 2 if args.require_all and not out['all_publishers_returned_confirmed_urls'] else 0
     finally:
+        if run_id:
+            with db:
+                db.execute('UPDATE benchmark_runs SET finished_at=? WHERE run_id=?',(datetime.now(timezone.utc).isoformat(),run_id))
         db.close()
 
 

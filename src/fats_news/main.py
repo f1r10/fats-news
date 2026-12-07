@@ -69,6 +69,9 @@ def build_parser():
         help="Do not update Brain",
     )
 
+    parser.add_argument("--learned-only",action="store_true",
+        help="Require a saved SITE-LEARN strategy; do not attempt bounded ordinary recovery")
+
     parser.add_argument(
         "--brain-stats",
 
@@ -111,6 +114,8 @@ def build_parser():
                          help="If direct discovery is incomplete or empty, query the independent GDELT index")
     sources.add_argument("--index-only", action="store_true",
                          help="Query GDELT only; do not contact the publisher or change Brain")
+    sources.add_argument("--feed-directory",action="store_true",
+                         help="Discover publisher-advertised feeds and read snapshots only; no article crawling")
     sources.add_argument("--feeds-only", action="store_true",
                          help="Read explicitly approved publisher feeds without crawling article pages")
     parser.add_argument("--feed", action="append", default=[],
@@ -136,6 +141,9 @@ def print_report(result, limit=None):
     print("Status:", report.status)
     print("Incomplete:", report.incomplete)
     print("Coverage:", report.coverage_status)
+    print("Observation:", report.observation_outcome)
+    print("Window supported:", report.window_supported)
+    print("Observation reasons:", ", ".join(report.observation_reasons) or "none")
 
     print(
         "Checked at:",
@@ -347,7 +355,7 @@ def main():
 
     if args.feed and not args.feeds_only:
         parser.error("--feed requires --feeds-only")
-    if (args.index_only or args.feeds_only) and (args.cold or args.audit):
+    if (args.index_only or args.feeds_only or args.feed_directory) and (args.cold or args.audit):
         parser.error("--cold and --audit are for direct publisher discovery")
     if (args.index_only or args.index_fallback) and args.hours > 720:
         parser.error("Index lookup supports at most 720 hours")
@@ -357,20 +365,20 @@ def main():
     browser = None
     automatic_feeds = []
     json_lists = []
-    if not any((args.direct_only, args.feeds_only, args.index_only,
+    if not any((args.direct_only, args.feeds_only, args.feed_directory, args.index_only,
                 args.index_fallback, args.cold, args.audit)):
         try:
             automatic_feeds = approved_feeds(args.url, optional=True)
             json_lists = load_json_lists(args.url)
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
-    automatic = not any((args.direct_only, args.feeds_only, args.index_only,
+    automatic = not any((args.direct_only, args.feeds_only, args.feed_directory, args.index_only,
                          args.index_fallback, args.cold, args.audit, args.no_browser))
     if args.open_on_failure and not automatic:
         parser.error("--open-on-failure requires automatic browser mode")
     learned = study = None
     partial_mode=False
-    if not any((args.direct_only,args.feeds_only,args.index_only,args.index_fallback,args.cold,args.audit,args.open_on_failure,
+    if not any((args.direct_only,args.feeds_only,args.feed_directory,args.index_only,args.index_fallback,args.cold,args.audit,args.open_on_failure,
                 automatic_feeds,json_lists)):
         from fats_news.brain.site_learning import lookup_plan, lookup_partial_plan, replay, mark_partial, unavailable_result, learning_path, lookup_legacy_replay
         from fats_news.discovery.metadata_cache import metadata_path
@@ -389,7 +397,9 @@ def main():
         profile,proof=learned
         try:
             cache_path=None if args.no_learn or os.getenv("FAST_NEWS_DISABLE_METADATA_CACHE")=="1" else metadata_path(learning_path())
-            result,_,_,_=asyncio.run(replay(profile,args.hours,None,requested=args.url,limits=limits,article_budget=proof.get("article_budget"),cache_path=cache_path))
+            from fats_news.discovery.source_snapshot import snapshot_path
+            snapshots=None if args.no_learn or os.getenv("FAST_NEWS_DISABLE_SOURCE_CACHE")=="1" else snapshot_path(learning_path())
+            result,_,_,_=asyncio.run(replay(profile,args.hours,None,requested=args.url,limits=limits,article_budget=proof.get("article_budget"),cache_path=cache_path,source_cache_path=snapshots))
         except (ValueError,OSError,RuntimeError) as exc:
             parser.error(str(exc))
         if partial_mode:
@@ -397,7 +407,27 @@ def main():
         result.reasons.append("trained_window:"+str(profile.learned_window_hours))
         result.reasons.append("training_status:"+proof["status"])
     elif study:
-        result=unavailable_result(args.url,args.hours,study)
+        from fats_news.brain.site_learning import safe_unlearned_fallback
+        if not args.learned_only and safe_unlearned_fallback(study,args.hours):
+            # One bounded ordinary engine attempt, not a full deep study or
+            # automatic browser cascade. Preserve the SITE-LEARN database.
+            caps=dict(max_requests=80,max_total_bytes=32*1024*1024,max_elapsed_seconds=20,max_source_documents=40)
+            recovery_limits={k:min(v,caps[k]) for k,v in limits.items()}
+            try:
+                result=asyncio.run(NewsEngine(**recovery_limits).scan(args.url,hours=args.hours,no_learn=args.no_learn))
+            except (ValueError,OSError) as exc:
+                parser.error(str(exc))
+            result.reasons.append("bounded_unlearned_fallback")
+            result.report.errors.append("No compatible SITE-LEARN plan; performed one bounded ordinary discovery attempt.")
+        else:
+            result=unavailable_result(args.url,args.hours,study)
+    elif args.feed_directory:
+        try:
+            report=asyncio.run(scan_approved_feeds(args.url,args.hours,[],discover_directory=True,**limits))
+        except (ValueError,OSError) as exc:
+            parser.error(str(exc))
+        result=EngineResult(report=report,plan=ExecutionPlan(mode=ScanMode.FEEDS),
+                            reasons=["advertised_feed_snapshots","brain_unchanged"])
     elif args.index_only:
         index = asyncio.run(lookup_index(args.url, args.hours, max_requests=args.max_requests,
             max_total_bytes=args.max_bytes, max_elapsed_seconds=args.max_seconds))
@@ -435,6 +465,8 @@ def main():
     if args.json:
 
         payload = asdict(result)
+        payload["report"]["observation_outcome"]=result.report.observation_outcome
+        payload["report"]["observation_reasons"]=result.report.observation_reasons
         if browser is not None:
             payload["browser"] = browser
         if index is not None:
