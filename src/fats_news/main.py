@@ -141,6 +141,9 @@ def print_report(result, limit=None):
     print("Status:", report.status)
     print("Incomplete:", report.incomplete)
     print("Coverage:", report.coverage_status)
+    print("Observation:", report.observation_outcome)
+    print("Window supported:", report.window_supported)
+    print("Observation reasons:", ", ".join(report.observation_reasons) or "none")
 
     print(
         "Checked at:",
@@ -394,7 +397,9 @@ def main():
         profile,proof=learned
         try:
             cache_path=None if args.no_learn or os.getenv("FAST_NEWS_DISABLE_METADATA_CACHE")=="1" else metadata_path(learning_path())
-            result,_,_,_=asyncio.run(replay(profile,args.hours,None,requested=args.url,limits=limits,article_budget=proof.get("article_budget"),cache_path=cache_path))
+            from fats_news.discovery.source_snapshot import snapshot_path
+            snapshots=None if args.no_learn or os.getenv("FAST_NEWS_DISABLE_SOURCE_CACHE")=="1" else snapshot_path(learning_path())
+            result,_,_,_=asyncio.run(replay(profile,args.hours,None,requested=args.url,limits=limits,article_budget=proof.get("article_budget"),cache_path=cache_path,source_cache_path=snapshots))
         except (ValueError,OSError,RuntimeError) as exc:
             parser.error(str(exc))
         if partial_mode:
@@ -460,6 +465,8 @@ def main():
     if args.json:
 
         payload = asdict(result)
+        payload["report"]["observation_outcome"]=result.report.observation_outcome
+        payload["report"]["observation_reasons"]=result.report.observation_reasons
         if browser is not None:
             payload["browser"] = browser
         if index is not None:

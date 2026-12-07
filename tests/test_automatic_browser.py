@@ -200,6 +200,8 @@ def test_batch_retries_only_empty_without_gui(tmp_path,monkeypatch):
     root='https://publisher.example.com/'
     queue=[root,'https://second.example.com/','https://third.example.com/']
     monkeypatch.setattr(vp,'load_queue',lambda path:queue)
+    monkeypatch.setattr(vp.subprocess,'check_output',lambda *a,**k:'0'*40)
+    catalog=tmp_path/'catalog.json';catalog.write_text('{}')
     journal=tmp_path/'journal.sqlite3'
     with vp.connect(journal) as db:
         failed=vp.failure_row(root,24,'extraction_failure',1)
@@ -212,7 +214,7 @@ def test_batch_retries_only_empty_without_gui(tmp_path,monkeypatch):
         report=asdict(normal_report(datetime.now(timezone.utc),rows=[Article(ROOT+'news/a',date_status=DateStatus.CONFIRMED)]))
         return SimpleNamespace(returncode=0,stdout=json.dumps(report,default=str),stderr='')
     monkeypatch.setattr(vp.subprocess,'run',run)
-    assert vp.main(['--journal',str(journal),'--retry-empty','--confirm-authorized','--learn'])==0
+    assert vp.main(['--catalog',str(catalog),'--journal',str(journal),'--retry-empty','--confirm-authorized','--learn'])==0
     assert len(calls)==1
     with vp.connect(journal) as db:
         stats=vp.summary(db,queue,24)
